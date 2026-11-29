@@ -39,11 +39,14 @@ ARCHIVE_CACHE_TTL_S = 86400
 
 # Intraday PV scale: actual/forecast of the reference MPPT over the last completed slots.
 # The reference MPPT is the MPPT of the block flagged ``scale_reference`` in the config.
+# The raw ratio is pulled halfway toward 1 and then clamped. A two-hour window
+# while the sun is low can read 1.5–2×; applying that raw ratio lifts the noon peak.
 PV_SCALE_WINDOW_SLOTS = 8
 PV_SCALE_MIN_SLOTS = 4
 PV_SCALE_MIN_REF_KW = 0.2
-PV_SCALE_MIN = 0.25
-PV_SCALE_MAX = 2.0
+PV_SCALE_GAIN = 0.5
+PV_SCALE_MIN = 0.75
+PV_SCALE_MAX = 1.25
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +385,12 @@ def pv_q15_from_radiation(
     return [round(float(v), 6) for v in q15[:fc.Q15_PER_DAY]]
 
 
+def _damped_pv_scale(ratio: float) -> float:
+    """Half of the actual/forecast error, then clamped to a narrow band."""
+    damped = 1.0 + PV_SCALE_GAIN * (ratio - 1.0)
+    return round(min(PV_SCALE_MAX, max(PV_SCALE_MIN, damped)), 4)
+
+
 def pv_scale_factors(
     ref_forecast_kw: list[float],
     ref_actual_kw: list[float | None],
@@ -391,6 +400,8 @@ def pv_scale_factors(
 
     Slot i uses the window ending at min(i, until_slot): elapsed slots get the scale
     known just before them, later slots get the scale known at ``until_slot``.
+    The ratio is damped toward 1 so a short bright or dark spell nudges the plan
+    instead of rewriting the rest of the day.
     """
     out: list[float] = []
     for i in range(fc.Q15_PER_DAY):
@@ -408,7 +419,7 @@ def pv_scale_factors(
         if n < PV_SCALE_MIN_SLOTS or ref <= 0:
             out.append(1.0)
         else:
-            out.append(round(min(PV_SCALE_MAX, max(PV_SCALE_MIN, act / ref)), 4))
+            out.append(_damped_pv_scale(act / ref))
     return out
 
 
