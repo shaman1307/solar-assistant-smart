@@ -109,7 +109,7 @@ def test_long_poll_uses_session_kwh_delta(sqlite_db):
     save_ev_measured_q15("2026-12-12", {
         "energy_kwh_q15": [0.0] * 96,
         "power_kw_q15": [0.0] * 96,
-        "covered_q15": [True] + [False] * 95,
+        "covered_q15": [False] * 96,
     })
     apply_wallbox_poll(
         {
@@ -164,6 +164,51 @@ def test_resolved_ev_energy_merges_plan_on_gaps(sqlite_db):
     merged = resolved_ev_energy_q15("2026-06-01", planned)
     assert merged[0] == pytest.approx(0.0)
     assert merged[4] == pytest.approx(1.25)
+
+
+def test_production_legacy_rows_first_backfill_no_double_count(sqlite_db):
+    """Reproduce Dec 12 deploy: legacy PR #6 buckets must not receive add-on energy."""
+    poll_at = _dt(2026, 12, 12, 2, 47, 53)
+    save_ev_measured_q15("2026-12-12", {
+        "energy_kwh_q15": [
+            0.0 if i not in (9, 10, 11) else {9: 1.509, 10: 1.774, 11: 0.177}[i]
+            for i in range(96)
+        ],
+        "power_kw_q15": [0.0] * 96,
+    })
+
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 20.4,
+            "power_kw": 7.0,
+            "session_duration": "02:54:10",
+        },
+        now=poll_at,
+    )
+    energy = get_measured_energy_q15("2026-12-12")
+    assert energy[9] == pytest.approx(1.509, abs=0.001)
+    assert energy[10] == pytest.approx(1.774, abs=0.001)
+    assert energy[11] == pytest.approx(0.177, abs=0.001)
+    yday = get_measured_energy_q15("2026-12-11")
+    filled = sum(energy[0:9]) + sum(yday) + 1.509 + 1.774 + 0.177
+    assert filled == pytest.approx(20.4, abs=0.15)
+    assert energy[0] == pytest.approx(energy[1], rel=0.05)
+
+    # Idempotent repeat poll must not inflate legacy buckets again.
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 20.45,
+            "power_kw": 7.0,
+            "session_duration": "02:54:30",
+        },
+        now=poll_at.replace(minute=48),
+        gap_seconds=400,
+    )
+    energy2 = get_measured_energy_q15("2026-12-12")
+    assert energy2[9] == pytest.approx(1.509, abs=0.001)
+    assert energy2[10] == pytest.approx(1.774, abs=0.001)
 
 
 def test_normalize_poll_interval_3600():
