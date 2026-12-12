@@ -53,6 +53,9 @@ files=(
   src/forecast.py
   src/forecast_cache.py
   src/ev_charging.py
+  src/ev_measured.py
+  src/feyree_wallbox.py
+  src/wallbox_config.py
   src/rce.py
   src/timer_plan.py
   src/simulation.py

@@ -50,7 +50,7 @@ flowchart LR
 
 - **Dashboard** — live PV, load, battery, grid; energy overview from IHDB.
 - **Power Management** — scale PV and consumption forecast totals up to 2 days ahead. Saved in config, applied to the plan. Cleared overnight so the next day starts from fresh forecasts.
-- **EV Charging** — day and night charge windows (time and power) up to 2 days ahead. Enabled windows add load to the forecast. Past EV sessions are excluded from the weekday load profile.
+- **EV Charging** — day and night charge windows (time and power) up to 2 days ahead. Enabled windows add load to the forecast. Past EV sessions are excluded from the weekday load profile. Optional **read-only Feyree wallbox** (Tuya LAN via `tinytuya`) records actual charging power and folds it into today’s load forecast without sending any commands to the charger.
 - **Energy arbitrage** (Rules) — rolling today + tomorrow: planned action, grid import/export, battery SOC, estimated costs.
 - **Timer Schedule** (Rules) — view and edit SRNE charge and discharge windows. In **Smart** or **Smart+**, the Pi applies the plan automatically.
 - **Monthly history** — closed calendar months from IHDB: daily production, import, export, Energy Cost, Service Cost, and the running **Energy Deposit Total**.
@@ -124,6 +124,24 @@ Daily files: `logs/YYYY/MM/YYYY-MM-DD.log` (Europe/Warsaw).
 
 Copies app code and reloads `smart`. **`sa-config.yaml` on the Pi is not overwritten.**
 
+Place the Feyree Tuya secret file on the Pi manually (never commit it):
+
+```bash
+mkdir -p ~/.solar-smart
+nano ~/.solar-smart/feyree_secret.json
+```
+
+```json
+{
+  "device_id": "bf155fa1deb77f1dd2afnq",
+  "local_key": "YOUR_TUYA_LOCAL_KEY",
+  "ip": "192.168.8.132",
+  "version": "3.5"
+}
+```
+
+Enable polling in **Configuration → EV Power → Feyree wallbox**, or set `ev.wallbox.enabled: true` in `sa-config.yaml`. Saving in the UI starts or stops the poller without restarting `smart.service`. Solar Smart polls the charger read-only (`DeviceState` / `DeviceKw` / `DeviceKwh` DPs) and records measured kWh per 15-minute slot in SQLite. The optimizer treats that energy as EV load and subtracts it from IHDB house load when building the weekday consumption baseline.
+
 ## Local development (Windows)
 
 ```powershell
@@ -154,8 +172,9 @@ Other flags:
 - `smart_mode_enabled` — write timers to SolarAssistant
 - `debug_tab_enabled` — Debug tab in the UI
 - `simulation.losses_pct` — conversion losses (percent); default **7.5%** on each path
+- `ev.wallbox.enabled` — read-only Feyree LAN integration (`poll_interval_s`, `secret_file`, optional `FEYREE_LOCAL_KEY` env)
 
-Do not commit `sa-config.yaml` or `sa-config.local.yaml`.
+Do not commit `sa-config.yaml`, `sa-config.local.yaml`, or `~/.solar-smart/feyree_secret.json`.
 
 ## License
 

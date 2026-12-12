@@ -28,6 +28,14 @@ battery:
 
 ev:
   max_power_kw: 11.0
+  # Read-only Feyree wallbox (Tuya LAN). local_key lives outside the repo — see README.
+  wallbox:
+    enabled: false
+    poll_interval_s: 45
+    device_id: bf155fa1deb77f1dd2afnq
+    protocol_version: "3.5"
+    secret_file: ~/.solar-smart/feyree_secret.json
+    rescan_cooldown_s: 300
 
 simulation:
   min_soc_pct: 15

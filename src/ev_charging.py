@@ -12,6 +12,7 @@ from typing import Any
 from .config import BASE_DIR
 from .sqlite_store import load_ev_store_json, migrate_ev_json_to_sqlite, save_ev_store_json
 from .influxdb import now_warsaw
+from . import ev_measured as ev_meas
 
 log = logging.getLogger(__name__)
 _session_lock = threading.Lock()
@@ -392,6 +393,49 @@ def _slot_q15_energy(
     return out
 
 
+def build_effective_ev_q15(
+    date_str: str,
+    cfg: dict,
+    *,
+    today_str: str | None = None,
+    tomorrow_str: str | None = None,
+    now: datetime | None = None,
+) -> list[float]:
+    """EV kWh per q15 for plan/forecast: measured past + max(plan, measured) ahead.
+
+    Manual slot plans cover future windows. Wallbox telemetry fills elapsed
+  intervals and can add load outside planned slots when the car charges ad hoc.
+    """
+    now = now or now_warsaw()
+    today_str = today_str or now.strftime("%Y-%m-%d")
+    tomorrow_str = tomorrow_str or (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    session = session_for_load_add(date_str, today_str, tomorrow_str, cfg)
+    planned = build_ev_q15(session)
+    measured = ev_meas.get_measured_energy_q15(date_str)
+    if date_str != today_str or sum(measured) <= 0:
+        return planned
+    slot = ev_meas.current_q15_index(now)
+    out: list[float] = []
+    for i in range(Q15_PER_DAY):
+        m = measured[i]
+        p = planned[i]
+        if i < slot:
+            out.append(round(m, 6))
+        else:
+            out.append(round(max(p, m), 6))
+    return out
+
+
+def ev_energy_q15_for_history(date_str: str, today_str: str, cfg: dict) -> list[float]:
+    """EV energy to subtract from IHDB load when building weekday load baseline."""
+    if ev_meas.measured_has_energy(date_str):
+        return ev_meas.get_measured_energy_q15(date_str)
+    hist = session_for_history_subtract(date_str, today_str, cfg)
+    if hist:
+        return build_ev_q15(hist)
+    return [0.0] * Q15_PER_DAY
+
+
 def build_ev_q15(session: dict[str, Any] | None) -> list[float]:
     if not session:
         return [0.0] * Q15_PER_DAY
@@ -444,6 +488,8 @@ def prune_old_sessions(cfg: dict) -> None:
 
 
 def api_payload(cfg: dict) -> dict[str, Any]:
+    from .feyree_wallbox import wallbox_api_section
+
     today_str = now_warsaw().strftime("%Y-%m-%d")
     tomorrow_str = (now_warsaw() + timedelta(days=1)).strftime("%Y-%m-%d")
     return {
@@ -452,11 +498,13 @@ def api_payload(cfg: dict) -> dict[str, Any]:
         "today": {
             "date": today_str,
             "session": get_session_for_ui(today_str, cfg),
+            "measured_q15_kwh": ev_meas.get_measured_energy_q15(today_str),
         },
         "tomorrow": {
             "date": tomorrow_str,
             "session": get_session_for_ui(tomorrow_str, cfg),
         },
+        "wallbox": wallbox_api_section(cfg),
     }
 
 
