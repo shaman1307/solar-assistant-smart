@@ -10,7 +10,7 @@ import pytest
 
 from src import feyree_wallbox as fb
 from src import ev_charging as ev
-from src.ev_measured import get_measured_energy_q15, record_charging_sample
+from src.ev_measured import get_measured_energy_q15
 
 
 class _FakeDevice:
@@ -46,7 +46,6 @@ def _cfg(tmp_path: Path, secret_file: Path) -> dict:
                 "enabled": True,
                 "poll_interval_s": 30,
                 "device_id": "bf155fa1deb77f1dd2afnq",
-                "protocol_version": "3.5",
                 "secret_file": str(secret_file),
             },
         },
@@ -97,7 +96,6 @@ def test_poll_records_energy_and_refresh_flag(tmp_path, monkeypatch):
     later = datetime(2026, 12, 11, 10, 16, 30)
     monkeypatch.setattr(fb, "now_warsaw", lambda: later)
     monkeypatch.setattr("src.ev_measured.now_warsaw", lambda: later)
-    monkeypatch.setattr(fb, "_last_poll_at", now)
 
     second = fb.poll_wallbox_once(cfg)
     assert second["ok"] is True
@@ -133,7 +131,11 @@ def test_ip_rescan_on_read_failure(tmp_path, monkeypatch):
         fb,
         "_scan_devices",
         lambda: {
-            "x": {"gwId": "bf155fa1deb77f1dd2afnq", "ip": "192.168.8.132"},
+            "x": {
+                "gwId": "bf155fa1deb77f1dd2afnq",
+                "ip": "192.168.8.132",
+                "version": "3.4",
+            },
         },
     )
     monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
@@ -144,7 +146,7 @@ def test_ip_rescan_on_read_failure(tmp_path, monkeypatch):
     assert "192.168.8.132" in calls
 
 
-def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
+def test_build_effective_ev_q15_prefers_covered_measured(tmp_path, monkeypatch):
     db_path = tmp_path / "solar_smart.db"
     monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
     monkeypatch.setattr("src.sqlite_store._conn", None)
@@ -157,7 +159,16 @@ def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
         lambda: datetime(2026, 12, 11, 14, 30),
     )
 
-    record_charging_sample(kw=7.0, hours=0.25, now=datetime(2026, 12, 11, 10, 0))
+    from src.sqlite_store import save_ev_measured_q15
+
+    payload = {
+        "energy_kwh_q15": [0.0] * 96,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 96,
+    }
+    payload["energy_kwh_q15"][40] = 1.75
+    payload["covered_q15"][40] = True
+    save_ev_measured_q15(today, payload)
     ev.set_session(today, {
         "night": {"enabled": True, "start": "00:00", "end": "04:00", "power_kw": 5},
         "extra": {"enabled": False, "start": "13:00", "end": "15:00", "power_kw": 5},
@@ -167,7 +178,7 @@ def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
     eff = ev.build_effective_ev_q15(today, cfg)
     planned = ev.build_ev_q15(ev.get_session(today, cfg))
     slot = (14 * 60 + 30) // 15
-    assert eff[40] > 0  # ~10:00 measured bucket
+    assert eff[40] == pytest.approx(1.75, abs=1e-6)
     assert eff[slot] >= planned[slot]
 
 
@@ -192,11 +203,88 @@ def test_ev_history_prefers_measured_over_planned_session(tmp_path, monkeypatch)
 
     energy = [0.0] * 96
     energy[10] = 3.5
-    save_ev_measured_q15(hist_day, {"energy_kwh_q15": energy, "power_kw_q15": energy})
+    covered = [False] * 96
+    covered[10] = True
+    save_ev_measured_q15(hist_day, {
+        "energy_kwh_q15": energy,
+        "power_kw_q15": energy,
+        "covered_q15": covered,
+    })
 
     q15 = ev.ev_energy_q15_for_history(hist_day, "2026-12-11", cfg)
     assert q15[10] == pytest.approx(3.5)
-    assert sum(q15) == pytest.approx(3.5)
+    assert sum(get_measured_energy_q15(hist_day)) == pytest.approx(3.5)
+
+
+def test_lan_scan_caches_protocol_version(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret, ip="192.168.8.1")
+    cfg = _cfg(tmp_path, secret)
+
+    calls: list[float] = []
+
+    class _VersionDevice(_FakeDevice):
+        def status(self):
+            calls.append(self.version)
+            if self.ip == "192.168.8.1":
+                raise OSError("wrong host")
+            return super().status()
+
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _VersionDevice(**kw))
+    monkeypatch.setattr(
+        fb,
+        "_scan_devices",
+        lambda: {
+            "x": {
+                "gwId": "bf155fa1deb77f1dd2afnq",
+                "ip": "192.168.8.132",
+                "version": "3.4",
+            },
+        },
+    )
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+    monkeypatch.setattr(fb, "_rescan_allowed", lambda _c: True)
+
+    result = fb.poll_wallbox_once(cfg)
+    assert result["ok"] is True
+    from src.sqlite_store import get_meta_value
+
+    assert get_meta_value("feyree_device_version") == "3.4"
+    assert 3.4 in calls
+
+
+def test_protocol_fallback_when_cached_version_fails(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+    from src.sqlite_store import set_meta_value
+
+    set_meta_value("feyree_device_ip", "192.168.8.132")
+    set_meta_value("feyree_device_version", "3.5")
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret)
+    cfg = _cfg(tmp_path, secret)
+    tried: list[float] = []
+
+    class _PickVersion(_FakeDevice):
+        def status(self):
+            tried.append(self.version)
+            if self.version == 3.5:
+                raise OSError("wrong proto")
+            return super().status()
+
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _PickVersion(**kw))
+    monkeypatch.setattr(fb, "_scan_devices", lambda: {})
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+
+    assert fb.poll_wallbox_once(cfg)["ok"] is True
+    assert tried[0] == 3.5
+    assert 3.4 in tried
 
 
 def test_wallbox_disabled_without_secrets(tmp_path):

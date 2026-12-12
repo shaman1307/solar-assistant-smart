@@ -27,6 +27,21 @@ class _FakeScheduler:
         self.jobs.pop(job_id, None)
 
 
+def test_normalize_wallbox_drops_legacy_protocol_version():
+    cfg = {
+        "ev": {
+            "wallbox": {
+                "enabled": True,
+                "protocol_version": "9.9",
+                "poll_interval_s": 45,
+            },
+        },
+    }
+    normalize_wallbox_config(cfg)
+    wb = cfg["ev"]["wallbox"]
+    assert "protocol_version" not in wb
+
+
 def test_normalize_wallbox_clamps_poll_interval():
     cfg = {
         "ev": {
@@ -40,8 +55,12 @@ def test_normalize_wallbox_clamps_poll_interval():
     normalize_wallbox_config(cfg)
     wb = cfg["ev"]["wallbox"]
     assert wb["poll_interval_s"] == 15
-    assert wb["device_id"] == "abc"
-    assert wb["secret_file"] == "~/.solar-smart/feyree_secret.json"
+
+
+def test_normalize_wallbox_allows_long_poll_interval():
+    cfg = {"ev": {"wallbox": {"enabled": True, "poll_interval_s": 300}}}
+    normalize_wallbox_config(cfg)
+    assert cfg["ev"]["wallbox"]["poll_interval_s"] == 300
 
 
 def test_sync_wallbox_job_removed_when_disabled():

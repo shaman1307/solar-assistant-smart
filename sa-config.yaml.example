@@ -33,7 +33,6 @@ ev:
     enabled: false
     poll_interval_s: 45
     device_id: bf155fa1deb77f1dd2afnq
-    protocol_version: "3.5"
     secret_file: ~/.solar-smart/feyree_secret.json
     rescan_cooldown_s: 300
 
