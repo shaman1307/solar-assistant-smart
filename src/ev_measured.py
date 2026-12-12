@@ -23,6 +23,7 @@ _lock = threading.Lock()
 Q15_PER_DAY = 96
 HISTORY_RETENTION_DAYS = 35
 Q15_MINUTES = 15
+_LEGACY_ENERGY_EPS = 1e-6
 _POLL_STATE_META_KEY = "feyree_poll_state"
 _SESSION_DROP_KWH = 0.3
 
@@ -53,17 +54,6 @@ def _default_day_payload() -> dict[str, Any]:
     }
 
 
-def _load_day_payload(date_str: str) -> dict[str, Any]:
-    stored = load_ev_measured_q15(date_str)
-    if not stored:
-        return _default_day_payload()
-    out = _default_day_payload()
-    out["energy_kwh_q15"] = _pad_floats(stored.get("energy_kwh_q15"), Q15_PER_DAY)
-    out["power_kw_q15"] = _pad_floats(stored.get("power_kw_q15"), Q15_PER_DAY)
-    out["covered_q15"] = _pad_bools(stored.get("covered_q15"), Q15_PER_DAY)
-    return out
-
-
 def _pad_floats(values: Any, size: int) -> list[float]:
     raw = list(values or [])
     while len(raw) < size:
@@ -76,6 +66,39 @@ def _pad_bools(values: Any, size: int) -> list[bool]:
     while len(raw) < size:
         raw.append(False)
     return [bool(v) for v in raw[:size]]
+
+
+def _apply_legacy_covered_mask(
+    energy: list[float],
+    covered: list[bool],
+) -> list[bool]:
+    """PR #6 rows without covered_q15: honour existing bucket energy."""
+    out = list(covered)
+    has_stored_mask = any(out)
+    first_energy: int | None = None
+    for i in range(Q15_PER_DAY):
+        if energy[i] > _LEGACY_ENERGY_EPS:
+            out[i] = True
+            if first_energy is None:
+                first_energy = i
+    if not has_stored_mask and first_energy is not None:
+        for i in range(first_energy, Q15_PER_DAY):
+            out[i] = True
+    return out
+
+
+def _load_day_payload(date_str: str) -> dict[str, Any]:
+    stored = load_ev_measured_q15(date_str)
+    if not stored:
+        return _default_day_payload()
+    out = _default_day_payload()
+    out["energy_kwh_q15"] = _pad_floats(stored.get("energy_kwh_q15"), Q15_PER_DAY)
+    out["power_kw_q15"] = _pad_floats(stored.get("power_kw_q15"), Q15_PER_DAY)
+    stored_covered = _pad_bools(stored.get("covered_q15"), Q15_PER_DAY)
+    out["covered_q15"] = _apply_legacy_covered_mask(
+        out["energy_kwh_q15"], stored_covered,
+    )
+    return out
 
 
 def _save_day_payload(date_str: str, payload: dict[str, Any]) -> None:
@@ -92,6 +115,11 @@ def get_measured_power_kw_q15(date_str: str) -> list[float]:
 
 def get_covered_q15(date_str: str) -> list[bool]:
     return list(_load_day_payload(date_str)["covered_q15"])
+
+
+def is_slot_effectively_covered(date_str: str, slot: int) -> bool:
+    payload = _load_day_payload(date_str)
+    return bool(payload["covered_q15"][slot])
 
 
 def parse_ctime_duration(value: Any) -> timedelta | None:
@@ -113,37 +141,114 @@ def parse_ctime_duration(value: Any) -> timedelta | None:
         return None
 
 
-def _q15_slot_start(dt: datetime, slot: int) -> datetime:
-    base = dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    return base + timedelta(minutes=slot * Q15_MINUTES)
-
-
 def _floor_q15(dt: datetime) -> datetime:
     minute = (dt.minute // Q15_MINUTES) * Q15_MINUTES
     return dt.replace(minute=minute, second=0, microsecond=0)
 
 
-def _ceil_q15(dt: datetime) -> datetime:
-    floored = _floor_q15(dt)
-    if floored == dt.replace(second=0, microsecond=0) and dt.microsecond == 0 and dt.second == 0:
-        return floored
-    return floored + timedelta(minutes=Q15_MINUTES)
+def _slot_bounds(dt: datetime) -> tuple[datetime, datetime]:
+    start = _floor_q15(dt)
+    return start, start + timedelta(minutes=Q15_MINUTES)
 
 
-def _sum_energy_in_range(t_start: datetime, t_end: datetime) -> float:
-    """Sum full q15 bucket energies overlapping [t_start, t_end)."""
+def _uncovered_segments(t_start: datetime, t_end: datetime) -> list[tuple[datetime, datetime]]:
+    if t_end <= t_start:
+        return []
+    segments: list[tuple[datetime, datetime]] = []
+    cursor = t_start
+    while cursor < t_end:
+        slot_start, slot_end = _slot_bounds(cursor)
+        overlap_start = max(t_start, cursor)
+        overlap_end = min(t_end, slot_end)
+        if overlap_end > overlap_start:
+            date_str = overlap_start.strftime("%Y-%m-%d")
+            slot = q15_index_from_datetime(overlap_start)
+            if not is_slot_effectively_covered(date_str, slot):
+                segments.append((overlap_start, overlap_end))
+        cursor = overlap_end if overlap_end > cursor else slot_end
+    return segments
+
+
+def _uncovered_seconds(t_start: datetime, t_end: datetime) -> float:
+    return sum((end - start).total_seconds() for start, end in _uncovered_segments(t_start, t_end))
+
+
+def sum_covered_energy_between(t_start: datetime, t_end: datetime) -> float:
     if t_end <= t_start:
         return 0.0
     total = 0.0
-    cur = _floor_q15(t_start)
-    while cur < t_end:
-        nxt = cur + timedelta(minutes=Q15_MINUTES)
-        if cur < t_end and nxt > t_start:
-            date_str = cur.strftime("%Y-%m-%d")
-            slot = q15_index_from_datetime(cur)
-            total += get_measured_energy_q15(date_str)[slot]
-        cur = nxt
+    cursor = t_start
+    while cursor < t_end:
+        slot_start, slot_end = _slot_bounds(cursor)
+        overlap_start = max(t_start, cursor)
+        overlap_end = min(t_end, slot_end)
+        if overlap_end > overlap_start:
+            date_str = overlap_start.strftime("%Y-%m-%d")
+            slot = q15_index_from_datetime(overlap_start)
+            if is_slot_effectively_covered(date_str, slot):
+                total += get_measured_energy_q15(date_str)[slot]
+        cursor = overlap_end if overlap_end > cursor else slot_end
     return total
+
+
+def distribute_energy_on_uncovered(
+    t_start: datetime,
+    t_end: datetime,
+    total_kwh: float,
+    *,
+    power_kw: float | None = None,
+    mark_covered: bool = True,
+) -> bool:
+    """Spread *total_kwh* by time only across uncovered parts of [t_start, t_end)."""
+    if total_kwh <= 0 or t_end <= t_start:
+        return False
+    segments = _uncovered_segments(t_start, t_end)
+    total_uncovered_s = sum((end - start).total_seconds() for start, end in segments)
+    if total_uncovered_s <= 0:
+        return False
+
+    day_cache: dict[str, dict[str, Any]] = {}
+    changed = False
+    for seg_start, seg_end in segments:
+        seg_s = (seg_end - seg_start).total_seconds()
+        if seg_s <= 0:
+            continue
+        seg_kwh = total_kwh * (seg_s / total_uncovered_s)
+        cur = _floor_q15(seg_start)
+        while cur < seg_end:
+            nxt = cur + timedelta(minutes=Q15_MINUTES)
+            overlap_start = max(seg_start, cur)
+            overlap_end = min(seg_end, nxt)
+            overlap_s = (overlap_end - overlap_start).total_seconds()
+            if overlap_s <= 0:
+                cur = nxt
+                continue
+            frac = overlap_s / seg_s
+            kwh = seg_kwh * frac
+            date_str = overlap_start.strftime("%Y-%m-%d")
+            slot = q15_index_from_datetime(overlap_start)
+            if is_slot_effectively_covered(date_str, slot):
+                cur = nxt
+                continue
+            payload = day_cache.get(date_str)
+            if payload is None:
+                payload = _load_day_payload(date_str)
+                day_cache[date_str] = payload
+            payload["energy_kwh_q15"][slot] = round(
+                payload["energy_kwh_q15"][slot] + kwh, 6,
+            )
+            if power_kw is not None and power_kw > 0:
+                payload["power_kw_q15"][slot] = round(
+                    max(payload["power_kw_q15"][slot], power_kw), 3,
+                )
+            if mark_covered:
+                payload["covered_q15"][slot] = True
+            changed = True
+            cur = nxt
+
+    for date_str, payload in day_cache.items():
+        _save_day_payload(date_str, payload)
+    return changed
 
 
 def distribute_energy_over_range(
@@ -154,48 +259,9 @@ def distribute_energy_over_range(
     power_kw: float | None = None,
     mark_covered: bool = True,
 ) -> bool:
-    if t_end <= t_start:
-        return False
-    if total_kwh < 0:
-        total_kwh = 0.0
-    span_s = (t_end - t_start).total_seconds()
-    if span_s <= 0:
-        return False
-
-    day_cache: dict[str, dict[str, Any]] = {}
-    cur = _floor_q15(t_start)
-    changed = False
-    while cur < t_end:
-        nxt = cur + timedelta(minutes=Q15_MINUTES)
-        overlap_start = max(t_start, cur)
-        overlap_end = min(t_end, nxt)
-        overlap_s = (overlap_end - overlap_start).total_seconds()
-        if overlap_s <= 0:
-            cur = nxt
-            continue
-        frac = overlap_s / span_s
-        kwh = total_kwh * frac
-        date_str = overlap_start.strftime("%Y-%m-%d")
-        slot = q15_index_from_datetime(overlap_start)
-        payload = day_cache.get(date_str)
-        if payload is None:
-            payload = _load_day_payload(date_str)
-            day_cache[date_str] = payload
-        payload["energy_kwh_q15"][slot] = round(
-            payload["energy_kwh_q15"][slot] + kwh, 6,
-        )
-        if power_kw is not None and power_kw > 0:
-            payload["power_kw_q15"][slot] = round(
-                max(payload["power_kw_q15"][slot], power_kw), 3,
-            )
-        if mark_covered:
-            payload["covered_q15"][slot] = True
-        changed = True
-        cur = nxt
-
-    for date_str, payload in day_cache.items():
-        _save_day_payload(date_str, payload)
-    return changed
+    return distribute_energy_on_uncovered(
+        t_start, t_end, total_kwh, power_kw=power_kw, mark_covered=mark_covered,
+    )
 
 
 def mark_covered_range(
@@ -204,15 +270,16 @@ def mark_covered_range(
     *,
     idle_authoritative: bool = True,
 ) -> bool:
-    """Mark q15 slots as poll-covered (idle = authoritative zero load)."""
     if t_end <= t_start:
         return False
     day_cache: dict[str, dict[str, Any]] = {}
-    cur = _floor_q15(t_start)
+    cursor = t_start
     changed = False
-    while cur < t_end:
-        date_str = cur.strftime("%Y-%m-%d")
-        slot = q15_index_from_datetime(cur)
+    while cursor < t_end:
+        slot_start, slot_end = _slot_bounds(cursor)
+        overlap_end = min(t_end, slot_end)
+        date_str = cursor.strftime("%Y-%m-%d")
+        slot = q15_index_from_datetime(cursor)
         payload = day_cache.get(date_str)
         if payload is None:
             payload = _load_day_payload(date_str)
@@ -220,9 +287,7 @@ def mark_covered_range(
         if idle_authoritative and not payload["covered_q15"][slot]:
             payload["covered_q15"][slot] = True
             changed = True
-        elif idle_authoritative:
-            payload["covered_q15"][slot] = True
-        cur += timedelta(minutes=Q15_MINUTES)
+        cursor = overlap_end if overlap_end > cursor else slot_end
     for date_str, payload in day_cache.items():
         _save_day_payload(date_str, payload)
     return changed
@@ -231,15 +296,29 @@ def mark_covered_range(
 def _load_poll_state() -> dict[str, Any]:
     raw = get_meta_value(_POLL_STATE_META_KEY)
     if not raw:
-        return {"last_poll_at": None, "last_session_kwh": None, "session_epoch": 0}
+        return _empty_poll_state()
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return {"last_poll_at": None, "last_session_kwh": None, "session_epoch": 0}
+        return _empty_poll_state()
     return {
         "last_poll_at": data.get("last_poll_at"),
         "last_session_kwh": data.get("last_session_kwh"),
         "session_epoch": int(data.get("session_epoch") or 0),
+        "backfill_epoch": data.get("backfill_epoch"),
+        "backfill_session_start": data.get("backfill_session_start"),
+        "backfill_completed_through": data.get("backfill_completed_through"),
+    }
+
+
+def _empty_poll_state() -> dict[str, Any]:
+    return {
+        "last_poll_at": None,
+        "last_session_kwh": None,
+        "session_epoch": 0,
+        "backfill_epoch": None,
+        "backfill_session_start": None,
+        "backfill_completed_through": None,
     }
 
 
@@ -256,11 +335,57 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
+def _backfill_already_done(
+    state: dict[str, Any],
+    *,
+    session_epoch: int,
+    session_start: datetime,
+    through: datetime,
+) -> bool:
+    if int(state.get("backfill_epoch") or -1) != session_epoch:
+        return False
+    if state.get("backfill_session_start") != session_start.isoformat():
+        return False
+    done_through = _parse_iso(state.get("backfill_completed_through"))
+    if done_through is None:
+        return False
+    return done_through >= through - timedelta(seconds=1)
+
+
+def _run_session_backfill(
+    state: dict[str, Any],
+    *,
+    session_start: datetime,
+    now: datetime,
+    session_kwh: float,
+    power_kw: float,
+    session_epoch: int,
+) -> bool:
+    if _backfill_already_done(
+        state, session_epoch=session_epoch, session_start=session_start, through=now,
+    ):
+        return False
+
+    already = sum_covered_energy_between(session_start, now)
+    missing = max(0.0, session_kwh - already)
+    changed = False
+    if missing > 0.01 and _uncovered_seconds(session_start, now) > 0:
+        changed = distribute_energy_on_uncovered(
+            session_start, now, missing, power_kw=power_kw or None,
+        )
+    else:
+        changed = mark_covered_range(session_start, now)
+
+    state["backfill_epoch"] = session_epoch
+    state["backfill_session_start"] = session_start.isoformat()
+    state["backfill_completed_through"] = now.isoformat()
+    return changed
+
+
 def resolved_ev_energy_q15(
     date_str: str,
     planned_q15: list[float],
 ) -> list[float]:
-    """Measured where poll-covered; manual plan elsewhere (gaps are not zero)."""
     measured = get_measured_energy_q15(date_str)
     covered = get_covered_q15(date_str)
     out: list[float] = []
@@ -283,7 +408,6 @@ def apply_wallbox_poll(
     *,
     gap_seconds: float = 180.0,
 ) -> bool:
-    """Record session counter deltas / backfill; returns True if buckets changed."""
     now = now or now_warsaw()
     if now.tzinfo is None:
         now = now.replace(tzinfo=WARSAW)
@@ -298,6 +422,7 @@ def apply_wallbox_poll(
         last_at = _parse_iso(state.get("last_poll_at"))
         last_sess = state.get("last_session_kwh")
         last_sess_f = float(last_sess) if last_sess is not None else None
+        session_epoch = int(state.get("session_epoch") or 0)
 
         session_reset = (
             last_sess_f is not None and session_kwh < last_sess_f - _SESSION_DROP_KWH
@@ -307,50 +432,42 @@ def apply_wallbox_poll(
         changed = False
 
         if session_reset:
-            state["session_epoch"] = int(state.get("session_epoch") or 0) + 1
+            session_epoch += 1
+            state["session_epoch"] = session_epoch
+            state["backfill_epoch"] = None
+            state["backfill_session_start"] = None
+            state["backfill_completed_through"] = None
             last_at = None
             last_sess_f = None
 
         if last_at is None or gap or session_reset:
             if is_charging and session_kwh > 0.01 and duration is not None:
                 session_start = now - duration
-                already = _sum_energy_in_range(session_start, now)
-                missing = max(0.0, session_kwh - already)
-                if missing > 0.01:
-                    changed |= distribute_energy_over_range(
-                        session_start,
-                        now,
-                        missing,
-                        power_kw=power_kw or None,
-                    )
-                else:
-                    changed |= mark_covered_range(session_start, now)
+                changed |= _run_session_backfill(
+                    state,
+                    session_start=session_start,
+                    now=now,
+                    session_kwh=session_kwh,
+                    power_kw=power_kw,
+                    session_epoch=session_epoch,
+                )
             elif last_at is not None:
                 changed |= mark_covered_range(last_at, now)
         else:
             if is_charging and last_sess_f is not None:
                 delta = session_kwh - last_sess_f
                 if delta > 0.0005:
-                    changed |= distribute_energy_over_range(
-                        last_at,
-                        now,
-                        delta,
-                        power_kw=power_kw or None,
+                    changed |= distribute_energy_on_uncovered(
+                        last_at, now, delta, power_kw=power_kw or None,
                     )
                 else:
                     changed |= mark_covered_range(last_at, now)
             elif not is_charging:
                 changed |= mark_covered_range(last_at, now)
-            else:
-                if power_kw > 0 and last_at is not None:
-                    hours = (now - last_at).total_seconds() / 3600.0
-                    if hours > 0:
-                        changed |= distribute_energy_over_range(
-                            last_at, now, power_kw * hours, power_kw=power_kw,
-                        )
 
         state["last_poll_at"] = now.isoformat()
         state["last_session_kwh"] = round(session_kwh, 4)
+        state["session_epoch"] = session_epoch
         _save_poll_state(state)
     return changed
 
@@ -361,13 +478,12 @@ def record_charging_sample(
     hours: float,
     now: datetime | None = None,
 ) -> bool:
-    """Legacy kW×h helper for tests."""
     now = now or now_warsaw()
     if hours <= 0 or kw <= 0:
         return False
     end = now
     start = now - timedelta(hours=hours)
-    return distribute_energy_over_range(start, end, kw * hours, power_kw=kw)
+    return distribute_energy_on_uncovered(start, end, kw * hours, power_kw=kw)
 
 
 def prune_measured_history(cfg: dict) -> None:
