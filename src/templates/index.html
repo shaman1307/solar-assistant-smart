@@ -2706,7 +2706,12 @@
               <div class="mt-2 space-y-2 text-xs text-gray-700 leading-relaxed">
                 <p><b>device_id (Virtual ID):</b> Tuya Smart / Smart Life app → open the charger → pencil or ⋯ (top right) → <i>Device Information</i> → <i>Virtual ID</i>. Or Tuya IoT Platform → Cloud → your project → Devices → Linked app account.</p>
                 <p><b>local_key:</b> <a href="https://platform.tuya.com" class="text-amber-800 underline" target="_blank" rel="noopener noreferrer">platform.tuya.com</a> → Cloud → API Explorer → select project and data center → Device Management → <i>Query Device Details</i> for your device_id → field <code class="bg-white px-1 rounded">local_key</code>.</p>
-                <p>Save a JSON file at <i>Secret file path</i> below with keys <code class="bg-white px-1 rounded">device_id</code> and <code class="bg-white px-1 rounded">local_key</code> (<code class="bg-white px-1 rounded">ip</code> / <code class="bg-white px-1 rounded">version</code> optional). Solar Smart only reads telemetry and <b>never sends commands</b> to the charger. Saving here starts or stops polling immediately (no smart.service restart).</p>
+                <p>On the Raspberry Pi, create a JSON secret file at <i>Secret file path</i> below (default <code class="bg-white px-1 rounded">~/.solar-smart/feyree_secret.json</code>, restrict with <code class="bg-white px-1 rounded">chmod 600</code>). Only <code class="bg-white px-1 rounded">device_id</code> and <code class="bg-white px-1 rounded">local_key</code> are required; LAN IP and Tuya protocol version are discovered via LAN scan and cached in the app database (not in this file). Device ID in Configuration above overrides <code class="bg-white px-1 rounded">device_id</code> in the file when set.</p>
+                <pre class="bg-white border border-amber-100 rounded-lg p-2 text-xs font-mono text-gray-800 overflow-x-auto">{
+  "device_id": "bf155fa1deb77f1dd2afnq",
+  "local_key": "&lt;16-char key from Tuya API Explorer&gt;"
+}</pre>
+                <p>Solar Smart only reads telemetry and <b>never sends commands</b> to the charger. Saving here starts or stops polling immediately (no smart.service restart).</p>
               </div>
             </details>
           </div>

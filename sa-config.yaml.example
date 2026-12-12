@@ -28,7 +28,7 @@ battery:
 
 ev:
   max_power_kw: 11.0
-  # Read-only Feyree wallbox (Tuya LAN). local_key lives outside the repo — see README.
+  # Read-only Feyree wallbox (Tuya LAN). Secret file on the Pi: device_id + local_key only — see README.
   wallbox:
     enabled: false
     poll_interval_s: 45
