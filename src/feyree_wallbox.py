@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .ev_measured import CHARGING_DP_STATES, record_charging_sample
+from .ev_measured import CHARGING_DP_STATES, apply_wallbox_poll
 from .influxdb import now_warsaw
 from .sqlite_store import get_meta_value, set_meta_value
 
@@ -29,7 +29,6 @@ _VERSION_FALLBACKS = (3.5, 3.4, 3.3)
 
 _lock = threading.Lock()
 _last_live: dict[str, Any] | None = None
-_last_poll_at: datetime | None = None
 _last_success_ip_at: float | None = None
 
 # Test hooks
@@ -60,7 +59,7 @@ def poll_interval_s(cfg: dict) -> int:
         v = int(wb.get("poll_interval_s") or _DEFAULT_POLL_S)
     except (TypeError, ValueError):
         v = _DEFAULT_POLL_S
-    return max(15, min(v, 120))
+    return max(15, min(v, 3600))
 
 
 def _secret_path(cfg: dict) -> Path:
@@ -377,23 +376,6 @@ def _resolve_ip(
     return (candidates[0] if candidates else None), True
 
 
-def _integrate_power(
-    *,
-    is_charging: bool,
-    power_kw: float | None,
-    now: datetime,
-) -> bool:
-    global _last_poll_at
-    changed = False
-    if _last_poll_at is not None and is_charging and power_kw and power_kw > 0:
-        delta_h = (now - _last_poll_at).total_seconds() / 3600.0
-        if 0 < delta_h < 0.5:
-            if record_charging_sample(kw=power_kw, hours=delta_h, now=now):
-                changed = True
-    _last_poll_at = now
-    return changed
-
-
 def poll_wallbox_once(cfg: dict) -> dict[str, Any]:
     """Single read-only poll. Safe when disabled or misconfigured."""
     wb = _wallbox_cfg(cfg)
@@ -474,11 +456,8 @@ def poll_wallbox_once(cfg: dict) -> dict[str, Any]:
     parsed["polled_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
     parsed["ip"] = outcome.used_ip
 
-    energy_changed = _integrate_power(
-        is_charging=bool(parsed.get("is_charging")),
-        power_kw=parsed.get("power_kw"),
-        now=now,
-    )
+    gap_s = float(max(poll_interval_s(cfg) * 2, 180))
+    energy_changed = apply_wallbox_poll(parsed, now=now, gap_seconds=gap_s)
 
     global _last_live
     _last_live = parsed

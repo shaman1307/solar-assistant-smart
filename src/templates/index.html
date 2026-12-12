@@ -2702,11 +2702,11 @@
               <span class="text-sm text-gray-900">Poll Tuya wallbox over LAN</span>
             </label>
             <details class="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 max-w-2xl">
-              <summary class="text-xs font-medium text-amber-800 cursor-pointer select-none">Как получить device_id и local_key</summary>
+              <summary class="text-xs font-medium text-amber-800 cursor-pointer select-none">How to get device_id and local_key</summary>
               <div class="mt-2 space-y-2 text-xs text-gray-700 leading-relaxed">
-                <p><b>device_id (Virtual ID):</b> приложение Tuya Smart / Smart Life → откройте зарядку → карандаш или «⋯» справа вверху → <i>Device Information</i> → <i>Virtual ID</i>. Либо Tuya IoT Platform → Cloud → проект → Devices → Linked app account.</p>
-                <p><b>local_key:</b> <a href="https://platform.tuya.com" class="text-amber-800 underline" target="_blank" rel="noopener noreferrer">platform.tuya.com</a> → Cloud → API Explorer → выберите проект и дата-центр → Device Management → <i>Query Device Details</i> с вашим device_id → поле <code class="bg-white px-1 rounded">local_key</code>.</p>
-                <p>Сохраните в JSON по пути <i>Secret file path</i> ниже: ключи <code class="bg-white px-1 rounded">device_id</code>, <code class="bg-white px-1 rounded">local_key</code> (<code class="bg-white px-1 rounded">ip</code> / <code class="bg-white px-1 rounded">version</code> необязательны). Solar Smart только читает телеметрию и <b>никогда не отправляет команды</b> на зарядку. Сохранение настроек здесь сразу включает или выключает опрос (без перезапуска smart.service).</p>
+                <p><b>device_id (Virtual ID):</b> Tuya Smart / Smart Life app → open the charger → pencil or ⋯ (top right) → <i>Device Information</i> → <i>Virtual ID</i>. Or Tuya IoT Platform → Cloud → your project → Devices → Linked app account.</p>
+                <p><b>local_key:</b> <a href="https://platform.tuya.com" class="text-amber-800 underline" target="_blank" rel="noopener noreferrer">platform.tuya.com</a> → Cloud → API Explorer → select project and data center → Device Management → <i>Query Device Details</i> for your device_id → field <code class="bg-white px-1 rounded">local_key</code>.</p>
+                <p>Save a JSON file at <i>Secret file path</i> below with keys <code class="bg-white px-1 rounded">device_id</code> and <code class="bg-white px-1 rounded">local_key</code> (<code class="bg-white px-1 rounded">ip</code> / <code class="bg-white px-1 rounded">version</code> optional). Solar Smart only reads telemetry and <b>never sends commands</b> to the charger. Saving here starts or stops polling immediately (no smart.service restart).</p>
               </div>
             </details>
           </div>
@@ -2714,7 +2714,7 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label class="text-xs text-gray-500 block mb-1">Poll interval (seconds)</label>
-                <input name="ev.wallbox.poll_interval_s" type="number" min="15" max="120" step="1" placeholder="45"
+                <input name="ev.wallbox.poll_interval_s" type="number" min="15" max="3600" step="1" placeholder="45"
                   class="w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 focus:outline-none focus:border-amber-500" />
               </div>
               <div class="sm:col-span-2">

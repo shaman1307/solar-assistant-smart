@@ -10,7 +10,7 @@ import pytest
 
 from src import feyree_wallbox as fb
 from src import ev_charging as ev
-from src.ev_measured import get_measured_energy_q15, record_charging_sample
+from src.ev_measured import get_measured_energy_q15
 
 
 class _FakeDevice:
@@ -96,7 +96,6 @@ def test_poll_records_energy_and_refresh_flag(tmp_path, monkeypatch):
     later = datetime(2026, 12, 11, 10, 16, 30)
     monkeypatch.setattr(fb, "now_warsaw", lambda: later)
     monkeypatch.setattr("src.ev_measured.now_warsaw", lambda: later)
-    monkeypatch.setattr(fb, "_last_poll_at", now)
 
     second = fb.poll_wallbox_once(cfg)
     assert second["ok"] is True
@@ -147,7 +146,7 @@ def test_ip_rescan_on_read_failure(tmp_path, monkeypatch):
     assert "192.168.8.132" in calls
 
 
-def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
+def test_build_effective_ev_q15_prefers_covered_measured(tmp_path, monkeypatch):
     db_path = tmp_path / "solar_smart.db"
     monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
     monkeypatch.setattr("src.sqlite_store._conn", None)
@@ -160,7 +159,16 @@ def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
         lambda: datetime(2026, 12, 11, 14, 30),
     )
 
-    record_charging_sample(kw=7.0, hours=0.25, now=datetime(2026, 12, 11, 10, 0))
+    from src.sqlite_store import save_ev_measured_q15
+
+    payload = {
+        "energy_kwh_q15": [0.0] * 96,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 96,
+    }
+    payload["energy_kwh_q15"][40] = 1.75
+    payload["covered_q15"][40] = True
+    save_ev_measured_q15(today, payload)
     ev.set_session(today, {
         "night": {"enabled": True, "start": "00:00", "end": "04:00", "power_kw": 5},
         "extra": {"enabled": False, "start": "13:00", "end": "15:00", "power_kw": 5},
@@ -170,7 +178,7 @@ def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
     eff = ev.build_effective_ev_q15(today, cfg)
     planned = ev.build_ev_q15(ev.get_session(today, cfg))
     slot = (14 * 60 + 30) // 15
-    assert eff[40] > 0  # ~10:00 measured bucket
+    assert eff[40] == pytest.approx(1.75, abs=1e-6)
     assert eff[slot] >= planned[slot]
 
 
@@ -195,11 +203,17 @@ def test_ev_history_prefers_measured_over_planned_session(tmp_path, monkeypatch)
 
     energy = [0.0] * 96
     energy[10] = 3.5
-    save_ev_measured_q15(hist_day, {"energy_kwh_q15": energy, "power_kw_q15": energy})
+    covered = [False] * 96
+    covered[10] = True
+    save_ev_measured_q15(hist_day, {
+        "energy_kwh_q15": energy,
+        "power_kw_q15": energy,
+        "covered_q15": covered,
+    })
 
     q15 = ev.ev_energy_q15_for_history(hist_day, "2026-12-11", cfg)
     assert q15[10] == pytest.approx(3.5)
-    assert sum(q15) == pytest.approx(3.5)
+    assert sum(get_measured_energy_q15(hist_day)) == pytest.approx(3.5)
 
 
 def test_lan_scan_caches_protocol_version(tmp_path, monkeypatch):

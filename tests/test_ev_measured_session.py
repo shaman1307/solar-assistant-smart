@@ -1,0 +1,174 @@
+"""EV measured energy: coverage gaps, backfill, long polls, session reset."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from src import ev_charging as ev
+from src.ev_measured import (
+    apply_wallbox_poll,
+    distribute_energy_over_range,
+    get_covered_q15,
+    get_measured_energy_q15,
+    mark_covered_range,
+    parse_ctime_duration,
+    resolved_ev_energy_q15,
+)
+from src.sqlite_store import save_ev_measured_q15
+
+WARSAW = ZoneInfo("Europe/Warsaw")
+
+
+def _dt(y, m, d, h, mi, s=0):
+    return datetime(y, m, d, h, mi, s, tzinfo=WARSAW)
+
+
+@pytest.fixture
+def sqlite_db(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+
+def test_parse_ctime():
+    from datetime import timedelta
+
+    assert parse_ctime_duration("02:22:00") == timedelta(hours=2, minutes=22)
+
+
+def test_gap_fallback_uses_planned_before_coverage(sqlite_db, monkeypatch):
+    monkeypatch.setattr(
+        ev,
+        "now_warsaw",
+        lambda: _dt(2026, 12, 12, 14, 30),
+    )
+    cfg = {"ev": {"max_power_kw": 11.0}}
+    today = "2026-12-12"
+    ev.set_session(today, {
+        "night": {"enabled": True, "start": "00:00", "end": "04:00", "power_kw": 6},
+        "extra": {"enabled": False, "start": "13:00", "end": "15:00", "power_kw": 5},
+        "day": {"enabled": False, "start": "22:00", "end": "00:00", "power_kw": 5},
+    }, cfg)
+
+    payload = {
+        "energy_kwh_q15": [0.0] * 96,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 96,
+    }
+    for slot in range(9, 16):
+        payload["energy_kwh_q15"][slot] = 1.5
+        payload["covered_q15"][slot] = True
+    save_ev_measured_q15(today, payload)
+
+    eff = ev.build_effective_ev_q15(today, cfg)
+    planned = ev.build_ev_q15(ev.get_session(today, cfg))
+    assert eff[0] == pytest.approx(planned[0], abs=1e-6)
+    assert eff[8] == pytest.approx(planned[8], abs=1e-6)
+    assert eff[10] == pytest.approx(1.5, abs=1e-6)
+
+
+def test_backfill_across_midnight(sqlite_db, monkeypatch):
+    monkeypatch.setattr("src.sqlite_store.set_meta_value", lambda *a, **k: None)
+    monkeypatch.setattr("src.sqlite_store.get_meta_value", lambda *a, **k: None)
+
+    poll_at = _dt(2026, 12, 12, 2, 16)
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 16.0,
+            "power_kw": 6.5,
+            "session_duration": "02:22:00",
+        },
+        now=poll_at,
+    )
+    yday = get_measured_energy_q15("2026-12-11")
+    today = get_measured_energy_q15("2026-12-12")
+    assert sum(yday[92:96]) + sum(today[0:10]) > 14.0
+    assert any(get_covered_q15("2026-12-11")[92:])
+    assert any(get_covered_q15("2026-12-12")[:10])
+
+
+def test_long_poll_uses_session_kwh_delta(sqlite_db):
+    import json
+
+    from src.sqlite_store import set_meta_value
+
+    t0 = _dt(2026, 12, 12, 0, 0)
+    t1 = _dt(2026, 12, 12, 0, 5)
+    set_meta_value(
+        "feyree_poll_state",
+        json.dumps({
+            "last_poll_at": t0.isoformat(),
+            "last_session_kwh": 10.0,
+            "session_epoch": 1,
+        }),
+    )
+    save_ev_measured_q15("2026-12-12", {
+        "energy_kwh_q15": [0.0] * 96,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [True] + [False] * 95,
+    })
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 10.5,
+            "power_kw": 6.0,
+            "session_duration": "00:05:00",
+        },
+        now=t1,
+        gap_seconds=400,
+    )
+    energy = get_measured_energy_q15("2026-12-12")
+    assert energy[0] == pytest.approx(0.5, abs=0.08)
+
+
+def test_session_reset_starts_fresh_counter(sqlite_db, monkeypatch):
+    calls = {"n": 0}
+
+    def _set_meta(key, val):
+        calls["n"] += 1
+
+    monkeypatch.setattr("src.sqlite_store.set_meta_value", _set_meta)
+    monkeypatch.setattr(
+        "src.sqlite_store.get_meta_value",
+        lambda key: (
+            '{"last_poll_at":"2026-12-12T10:00:00+01:00","last_session_kwh":20.0,"session_epoch":3}'
+            if key == "feyree_poll_state"
+            else None
+        ),
+    )
+
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 0.5,
+            "power_kw": 7.0,
+            "session_duration": "00:03:00",
+        },
+        now=_dt(2026, 12, 12, 10, 5),
+    )
+    assert get_measured_energy_q15("2026-12-12")[40] == pytest.approx(0.5, abs=0.08)
+
+
+def test_resolved_ev_energy_merges_plan_on_gaps(sqlite_db):
+    planned = [0.0] * 96
+    planned[4] = 1.25
+    save_ev_measured_q15("2026-06-01", {
+        "energy_kwh_q15": [0.0] * 96,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [True] + [False] * 95,
+    })
+    merged = resolved_ev_energy_q15("2026-06-01", planned)
+    assert merged[0] == pytest.approx(0.0)
+    assert merged[4] == pytest.approx(1.25)
+
+
+def test_normalize_poll_interval_3600():
+    from src.wallbox_config import normalize_wallbox_config
+
+    cfg = {"ev": {"wallbox": {"enabled": True, "poll_interval_s": 1500}}}
+    normalize_wallbox_config(cfg)
+    assert cfg["ev"]["wallbox"]["poll_interval_s"] == 1500
