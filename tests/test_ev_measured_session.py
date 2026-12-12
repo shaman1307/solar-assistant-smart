@@ -107,9 +107,9 @@ def test_long_poll_uses_session_kwh_delta(sqlite_db):
         }),
     )
     save_ev_measured_q15("2026-12-12", {
-        "energy_kwh_q15": [0.0] * 96,
-        "power_kw_q15": [0.0] * 96,
-        "covered_q15": [False] * 96,
+        "energy_kwh_q15": [10.0] + [0.0] * 95,
+        "power_kw_q15": [6.0] + [0.0] * 95,
+        "covered_q15": [True] + [False] * 95,
     })
     apply_wallbox_poll(
         {
@@ -122,7 +122,7 @@ def test_long_poll_uses_session_kwh_delta(sqlite_db):
         gap_seconds=400,
     )
     energy = get_measured_energy_q15("2026-12-12")
-    assert energy[0] == pytest.approx(0.5, abs=0.08)
+    assert energy[0] == pytest.approx(10.5, abs=0.08)
 
 
 def test_session_reset_starts_fresh_counter(sqlite_db, monkeypatch):
@@ -209,6 +209,190 @@ def test_production_legacy_rows_first_backfill_no_double_count(sqlite_db):
     energy2 = get_measured_energy_q15("2026-12-12")
     assert energy2[9] == pytest.approx(1.509, abs=0.001)
     assert energy2[10] == pytest.approx(1.774, abs=0.001)
+
+
+def test_poll_delta_fills_partly_covered_slot(sqlite_db):
+    """dp112 deltas must land in [prev_poll, now] even when the slot is already covered."""
+    import json
+
+    from src.sqlite_store import set_meta_value
+
+    session_start = _dt(2026, 12, 11, 23, 54, 23)
+    t_prev = _dt(2026, 12, 12, 3, 15, 58)
+    t_now = _dt(2026, 12, 12, 3, 22, 0)
+    yday = [0.0] * 96
+    yday[95] = 0.65
+    save_ev_measured_q15("2026-12-11", {
+        "energy_kwh_q15": yday,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 95 + [True],
+    })
+    save_ev_measured_q15("2026-12-12", {
+        "energy_kwh_q15": [1.75] * 13 + [1.5] + [0.0] * 82,
+        "power_kw_q15": [7.0] * 96,
+        "covered_q15": [True] * 14 + [False] * 82,
+    })
+    set_meta_value(
+        "feyree_poll_state",
+        json.dumps({
+            "last_poll_at": t_prev.isoformat(),
+            "last_session_kwh": 23.6,
+            "session_epoch": 1,
+            "backfill_session_start": session_start.isoformat(),
+        }),
+    )
+
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 24.3,
+            "power_kw": 7.0,
+            "session_duration": "03:27:37",
+        },
+        now=t_now,
+        gap_seconds=9999,
+    )
+    energy = get_measured_energy_q15("2026-12-12")
+    assert energy[13] > 1.5 + 0.35
+
+
+def test_production_dec12_timeline_no_dip_and_session_sum(sqlite_db):
+    """Restart, interval 300→120, failed poll, restart; slots stay ~1.75 kWh and sum matches dp112."""
+    import json
+
+    from src.sqlite_store import set_meta_value
+
+    session_start = _dt(2026, 12, 11, 23, 54, 23)
+    rate_kw = 7.0
+
+    def session_kwh_at(t: datetime) -> float:
+        return round(rate_kw * (t - session_start).total_seconds() / 3600.0, 4)
+
+    def ctime_at(t: datetime) -> str:
+        d = t - session_start
+        sec = int(d.total_seconds())
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{s:02d}"
+
+    last_t = _dt(2026, 12, 12, 2, 52, 37)
+
+    yday_energy = [0.0] * 96
+    yday_energy[95] = 0.65
+    save_ev_measured_q15("2026-12-11", {
+        "energy_kwh_q15": yday_energy,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 95 + [True],
+    })
+    today_sum = session_kwh_at(last_t) - 0.65
+    full_slots = int(today_sum // 1.75)
+    remainder = round(today_sum - full_slots * 1.75, 6)
+    today_energy = [1.75] * full_slots + [remainder] + [0.0] * (96 - full_slots - 1)
+    covered = [True] * (full_slots + 1) + [False] * (96 - full_slots - 1)
+    save_ev_measured_q15("2026-12-12", {
+        "energy_kwh_q15": today_energy,
+        "power_kw_q15": [7.0] * 96,
+        "covered_q15": covered,
+    })
+    set_meta_value(
+        "feyree_poll_state",
+        json.dumps({
+            "last_poll_at": last_t.isoformat(),
+            "last_session_kwh": session_kwh_at(last_t),
+            "session_epoch": 1,
+            "backfill_session_start": session_start.isoformat(),
+            "backfill_epoch": 1,
+            "backfill_completed_through": last_t.isoformat(),
+        }),
+    )
+
+    poll_times = [
+        _dt(2026, 12, 12, 2, 57, 37),
+        _dt(2026, 12, 12, 3, 2, 37),
+        _dt(2026, 12, 12, 3, 7, 37),
+        _dt(2026, 12, 12, 3, 15, 58),
+        _dt(2026, 12, 12, 3, 17, 58),
+        _dt(2026, 12, 12, 3, 20, 8),
+    ]
+  # 03:11:58 failed — skipped
+
+    prev_kwh = session_kwh_at(last_t)
+    for t in poll_times:
+        sk = session_kwh_at(t)
+        apply_wallbox_poll(
+            {
+                "is_charging": True,
+                "session_kwh": sk,
+                "power_kw": rate_kw,
+                "session_duration": ctime_at(t),
+            },
+            now=t,
+            gap_seconds=9999,
+        )
+        prev_kwh = sk
+
+    final_t = poll_times[-1]
+    final_sk = session_kwh_at(final_t)
+    energy = get_measured_energy_q15("2026-12-12")
+    assert energy[11] == pytest.approx(1.75, abs=0.12)
+    assert energy[12] == pytest.approx(1.75, abs=0.12)
+    assert sum(energy) == pytest.approx(final_sk - 0.65, abs=0.25)
+    from src.ev_measured import sum_measured_energy_between
+
+    assert sum_measured_energy_between(session_start, final_t) == pytest.approx(
+        final_sk, abs=0.25,
+    )
+    resolved = resolved_ev_energy_q15(
+        "2026-12-12", [0.0] * 96, now=final_t, live_power_kw=rate_kw,
+    )
+    assert resolved[13] == pytest.approx(1.75, abs=0.15)
+
+
+def test_reconcile_catches_up_after_partly_filled_covered_slot(sqlite_db):
+    import json
+
+    from src.sqlite_store import set_meta_value
+
+    session_start = _dt(2026, 12, 11, 23, 54, 23)
+    t_prev = _dt(2026, 12, 12, 3, 15, 58)
+    t1 = _dt(2026, 12, 12, 3, 22, 0)
+    t2 = _dt(2026, 12, 12, 3, 24, 0)
+    yday = [0.0] * 96
+    yday[95] = 0.65
+    save_ev_measured_q15("2026-12-11", {
+        "energy_kwh_q15": yday,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 95 + [True],
+    })
+    save_ev_measured_q15("2026-12-12", {
+        "energy_kwh_q15": [1.65] * 13 + [1.5] + [0.0] * 82,
+        "power_kw_q15": [7.0] * 96,
+        "covered_q15": [True] * 14 + [False] * 82,
+    })
+    set_meta_value(
+        "feyree_poll_state",
+        json.dumps({
+            "last_poll_at": t_prev.isoformat(),
+            "last_session_kwh": 23.6,
+            "session_epoch": 1,
+            "backfill_session_start": session_start.isoformat(),
+        }),
+    )
+
+    apply_wallbox_poll(
+        {"is_charging": True, "session_kwh": 24.3, "power_kw": 7.0, "session_duration": "03:27:37"},
+        now=t1,
+        gap_seconds=9999,
+    )
+    apply_wallbox_poll(
+        {"is_charging": True, "session_kwh": 24.6, "power_kw": 7.0, "session_duration": "03:29:37"},
+        now=t2,
+        gap_seconds=9999,
+    )
+    from src.ev_measured import sum_measured_energy_between
+
+    assert sum_measured_energy_between(session_start, t2) == pytest.approx(24.6, abs=0.2)
+    assert get_measured_energy_q15("2026-12-12")[13] > 1.5 + 0.2
 
 
 def test_normalize_poll_interval_3600():
