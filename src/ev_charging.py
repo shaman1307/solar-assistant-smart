@@ -401,39 +401,28 @@ def build_effective_ev_q15(
     tomorrow_str: str | None = None,
     now: datetime | None = None,
 ) -> list[float]:
-    """EV kWh per q15 for plan/forecast: measured past + max(plan, measured) ahead.
+    """EV kWh per q15 for plan/forecast.
 
-    Manual slot plans cover future windows. Wallbox telemetry fills elapsed
-  intervals and can add load outside planned slots when the car charges ad hoc.
+    Poll-covered slots use wallbox actuals (including authoritative zero).
+    Gaps before polling or during outages fall back to manual slot plans.
     """
     now = now or now_warsaw()
     today_str = today_str or now.strftime("%Y-%m-%d")
     tomorrow_str = tomorrow_str or (now + timedelta(days=1)).strftime("%Y-%m-%d")
     session = session_for_load_add(date_str, today_str, tomorrow_str, cfg)
     planned = build_ev_q15(session)
-    measured = ev_meas.get_measured_energy_q15(date_str)
-    if date_str != today_str or sum(measured) <= 0:
+    if not ev_meas.measured_day_has_coverage(date_str):
         return planned
-    slot = ev_meas.current_q15_index(now)
-    out: list[float] = []
-    for i in range(Q15_PER_DAY):
-        m = measured[i]
-        p = planned[i]
-        if i < slot:
-            out.append(round(m, 6))
-        else:
-            out.append(round(max(p, m), 6))
-    return out
+    return ev_meas.resolved_ev_energy_q15(date_str, planned)
 
 
 def ev_energy_q15_for_history(date_str: str, today_str: str, cfg: dict) -> list[float]:
     """EV energy to subtract from IHDB load when building weekday load baseline."""
-    if ev_meas.measured_has_energy(date_str):
-        return ev_meas.get_measured_energy_q15(date_str)
     hist = session_for_history_subtract(date_str, today_str, cfg)
-    if hist:
-        return build_ev_q15(hist)
-    return [0.0] * Q15_PER_DAY
+    planned = build_ev_q15(hist) if hist else [0.0] * Q15_PER_DAY
+    if ev_meas.measured_day_has_coverage(date_str):
+        return ev_meas.resolved_ev_energy_q15(date_str, planned)
+    return planned
 
 
 def build_ev_q15(session: dict[str, Any] | None) -> list[float]:
