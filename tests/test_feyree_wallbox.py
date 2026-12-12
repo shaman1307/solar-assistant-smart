@@ -46,7 +46,6 @@ def _cfg(tmp_path: Path, secret_file: Path) -> dict:
                 "enabled": True,
                 "poll_interval_s": 30,
                 "device_id": "bf155fa1deb77f1dd2afnq",
-                "protocol_version": "3.5",
                 "secret_file": str(secret_file),
             },
         },
@@ -133,7 +132,11 @@ def test_ip_rescan_on_read_failure(tmp_path, monkeypatch):
         fb,
         "_scan_devices",
         lambda: {
-            "x": {"gwId": "bf155fa1deb77f1dd2afnq", "ip": "192.168.8.132"},
+            "x": {
+                "gwId": "bf155fa1deb77f1dd2afnq",
+                "ip": "192.168.8.132",
+                "version": "3.4",
+            },
         },
     )
     monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
@@ -197,6 +200,77 @@ def test_ev_history_prefers_measured_over_planned_session(tmp_path, monkeypatch)
     q15 = ev.ev_energy_q15_for_history(hist_day, "2026-12-11", cfg)
     assert q15[10] == pytest.approx(3.5)
     assert sum(q15) == pytest.approx(3.5)
+
+
+def test_lan_scan_caches_protocol_version(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret, ip="192.168.8.1")
+    cfg = _cfg(tmp_path, secret)
+
+    calls: list[float] = []
+
+    class _VersionDevice(_FakeDevice):
+        def status(self):
+            calls.append(self.version)
+            if self.ip == "192.168.8.1":
+                raise OSError("wrong host")
+            return super().status()
+
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _VersionDevice(**kw))
+    monkeypatch.setattr(
+        fb,
+        "_scan_devices",
+        lambda: {
+            "x": {
+                "gwId": "bf155fa1deb77f1dd2afnq",
+                "ip": "192.168.8.132",
+                "version": "3.4",
+            },
+        },
+    )
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+    monkeypatch.setattr(fb, "_rescan_allowed", lambda _c: True)
+
+    result = fb.poll_wallbox_once(cfg)
+    assert result["ok"] is True
+    from src.sqlite_store import get_meta_value
+
+    assert get_meta_value("feyree_device_version") == "3.4"
+    assert 3.4 in calls
+
+
+def test_protocol_fallback_when_cached_version_fails(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+    from src.sqlite_store import set_meta_value
+
+    set_meta_value("feyree_device_ip", "192.168.8.132")
+    set_meta_value("feyree_device_version", "3.5")
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret)
+    cfg = _cfg(tmp_path, secret)
+    tried: list[float] = []
+
+    class _PickVersion(_FakeDevice):
+        def status(self):
+            tried.append(self.version)
+            if self.version == 3.5:
+                raise OSError("wrong proto")
+            return super().status()
+
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _PickVersion(**kw))
+    monkeypatch.setattr(fb, "_scan_devices", lambda: {})
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+
+    assert fb.poll_wallbox_once(cfg)["ok"] is True
+    assert tried[0] == 3.5
+    assert 3.4 in tried
 
 
 def test_wallbox_disabled_without_secrets(tmp_path):

@@ -34,7 +34,6 @@ def normalize_wallbox_config(cfg: dict[str, Any]) -> None:
 
     device_id = str(raw.get("device_id") or _DEFAULT_DEVICE_ID).strip() or _DEFAULT_DEVICE_ID
     secret_file = str(raw.get("secret_file") or _DEFAULT_SECRET_FILE).strip() or _DEFAULT_SECRET_FILE
-    protocol = str(raw.get("protocol_version") or "3.5").strip() or "3.5"
 
     ev["wallbox"] = {
         "enabled": enabled,
@@ -42,5 +41,4 @@ def normalize_wallbox_config(cfg: dict[str, Any]) -> None:
         "rescan_cooldown_s": rescan_s,
         "device_id": device_id,
         "secret_file": secret_file,
-        "protocol_version": protocol,
     }

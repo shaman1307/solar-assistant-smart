@@ -23,6 +23,9 @@ _DEFAULT_DEVICE_ID = "bf155fa1deb77f1dd2afnq"
 _DEFAULT_SECRET_PATH = Path.home() / ".solar-smart" / "feyree_secret.json"
 _DEFAULT_POLL_S = 45
 _DEFAULT_RESCAN_COOLDOWN_S = 300
+_META_IP_KEY = "feyree_device_ip"
+_META_VERSION_KEY = "feyree_device_version"
+_VERSION_FALLBACKS = (3.5, 3.4, 3.3)
 
 _lock = threading.Lock()
 _last_live: dict[str, Any] | None = None
@@ -71,13 +74,30 @@ def _device_id(cfg: dict, secrets: dict[str, Any]) -> str:
     return str(secrets.get("device_id") or wb.get("device_id") or _DEFAULT_DEVICE_ID)
 
 
-def _protocol_version(cfg: dict, secrets: dict[str, Any]) -> float:
-    wb = _wallbox_cfg(cfg) or {}
-    raw = secrets.get("version") or wb.get("protocol_version") or "3.5"
+def _parse_version(raw: Any) -> float | None:
+    if raw is None:
+        return None
     try:
-        return float(raw)
+        return float(str(raw).strip())
     except (TypeError, ValueError):
-        return 3.5
+        return None
+
+
+def _cached_protocol_version() -> float | None:
+    return _parse_version(get_meta_value(_META_VERSION_KEY))
+
+
+def _protocol_version_candidates(secrets: dict[str, Any]) -> list[float]:
+    """Order: SQLite cache, secret file, then common Tuya LAN versions."""
+    out: list[float] = []
+    for candidate in (
+        _cached_protocol_version(),
+        _parse_version(secrets.get("version")),
+        *_VERSION_FALLBACKS,
+    ):
+        if candidate is not None and candidate not in out:
+            out.append(candidate)
+    return out or list(_VERSION_FALLBACKS)
 
 
 def load_secrets(cfg: dict) -> dict[str, Any] | None:
@@ -188,7 +208,7 @@ def _create_device(
     return dev
 
 
-def _lan_scan(device_id: str) -> str | None:
+def _lan_scan(device_id: str) -> dict[str, Any] | None:
     if _scan_devices is not None:
         found = _scan_devices()
     else:
@@ -202,20 +222,31 @@ def _lan_scan(device_id: str) -> str | None:
             continue
         dev_id = str(meta.get("gwId") or meta.get("id") or key or "")
         if dev_id == device_id:
-            ip = meta.get("ip")
+            ip = meta.get("ip") or key
             if ip:
-                return str(ip)
+                return {
+                    "ip": str(ip),
+                    "version": _parse_version(meta.get("version")),
+                }
     return None
 
 
 def _cached_ip() -> str | None:
-    ip = get_meta_value("feyree_device_ip")
+    ip = get_meta_value(_META_IP_KEY)
     return str(ip).strip() if ip else None
 
 
-def _persist_ip(ip: str, secrets_path: Path, secrets: dict[str, Any]) -> None:
-    set_meta_value("feyree_device_ip", ip)
+def _persist_lan_cache(
+    ip: str,
+    version: float | None,
+    secrets_path: Path,
+    secrets: dict[str, Any],
+) -> None:
+    set_meta_value(_META_IP_KEY, ip)
     secrets["ip"] = ip
+    if version is not None:
+        set_meta_value(_META_VERSION_KEY, str(version))
+        secrets["version"] = version
     try:
         secrets_path.parent.mkdir(parents=True, exist_ok=True)
         secrets_path.write_text(
@@ -223,7 +254,26 @@ def _persist_ip(ip: str, secrets_path: Path, secrets: dict[str, Any]) -> None:
             encoding="utf-8",
         )
     except OSError as exc:
-        log.debug("Could not write cached IP to secret file: %s", exc)
+        log.debug("Could not write cached LAN discovery to secret file: %s", exc)
+
+
+def _remember_protocol_version(
+    version: float,
+    secrets_path: Path,
+    secrets: dict[str, Any],
+) -> None:
+    if _cached_protocol_version() == version and secrets.get("version") == version:
+        return
+    set_meta_value(_META_VERSION_KEY, str(version))
+    secrets["version"] = version
+    try:
+        secrets_path.parent.mkdir(parents=True, exist_ok=True)
+        secrets_path.write_text(
+            json.dumps(secrets, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        log.debug("Could not write protocol version to secret file: %s", exc)
 
 
 def _rescan_allowed(cooldown_s: int) -> bool:
@@ -265,6 +315,29 @@ def _read_status(
     raise RuntimeError("empty DPS in status response")
 
 
+def _read_status_with_version_fallback(
+    *,
+    device_id: str,
+    ip: str,
+    local_key: str,
+    secrets: dict[str, Any],
+    secrets_path: Path,
+) -> tuple[dict[str, Any], float]:
+    last_exc: Exception | None = None
+    for version in _protocol_version_candidates(secrets):
+        try:
+            dps = _read_status(
+                device_id=device_id, ip=ip, local_key=local_key, version=version,
+            )
+            _remember_protocol_version(version, secrets_path, secrets)
+            return dps, version
+        except Exception as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("no protocol version candidates")
+
+
 def _resolve_ip(
     cfg: dict,
     *,
@@ -293,9 +366,14 @@ def _resolve_ip(
 
     _mark_rescan()
     found = _lan_scan(device_id)
-    if found:
-        _persist_ip(found, secret_path, secrets)
-        return found, True
+    if found and found.get("ip"):
+        _persist_lan_cache(
+            str(found["ip"]),
+            found.get("version"),
+            secret_path,
+            secrets,
+        )
+        return str(found["ip"]), True
     return (candidates[0] if candidates else None), True
 
 
@@ -331,8 +409,8 @@ def poll_wallbox_once(cfg: dict) -> dict[str, Any]:
         }
 
     device_id = _device_id(cfg, secrets)
-    version = _protocol_version(cfg, secrets)
     local_key = str(secrets["local_key"])
+    secret_path = _secret_path(cfg)
     now = now_warsaw()
 
     outcome: _PollOutcome | None = None
@@ -344,13 +422,17 @@ def poll_wallbox_once(cfg: dict) -> dict[str, Any]:
             return {"enabled": True, "ok": False, "error": "no_ip"}
 
         try:
-            dps = _read_status(
-                device_id=device_id, ip=ip, local_key=local_key, version=version,
+            dps, _version = _read_status_with_version_fallback(
+                device_id=device_id,
+                ip=ip,
+                local_key=local_key,
+                secrets=secrets,
+                secrets_path=secret_path,
             )
             parsed = parse_status_payload(dps)
             global _last_success_ip_at
             _last_success_ip_at = time.time()
-            _persist_ip(ip, _secret_path(cfg), secrets)
+            _persist_lan_cache(ip, _version, secret_path, secrets)
             outcome = _PollOutcome(ok=True, parsed=parsed, used_ip=ip)
         except Exception as exc:
             log.info("Feyree wallbox read failed at %s: %s", ip, exc)
@@ -359,8 +441,12 @@ def poll_wallbox_once(cfg: dict) -> dict[str, Any]:
             )
             if ip2 and ip2 != ip:
                 try:
-                    dps = _read_status(
-                        device_id=device_id, ip=ip2, local_key=local_key, version=version,
+                    dps, _version = _read_status_with_version_fallback(
+                        device_id=device_id,
+                        ip=ip2,
+                        local_key=local_key,
+                        secrets=secrets,
+                        secrets_path=secret_path,
                     )
                     parsed = parse_status_payload(dps)
                     outcome = _PollOutcome(
@@ -428,6 +514,7 @@ def wallbox_api_section(cfg: dict) -> dict[str, Any]:
         "poll_interval_s": poll_interval_s(cfg),
         "device_id": _device_id(cfg, load_secrets(cfg) or {}),
         "cached_ip": _cached_ip(),
+        "cached_protocol_version": _cached_protocol_version(),
         "live": live,
         "today_measured_kwh": measured_kwh,
         "today_measured_q15_kwh": get_measured_energy_q15(today),

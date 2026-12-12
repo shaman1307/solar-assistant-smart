@@ -27,6 +27,21 @@ class _FakeScheduler:
         self.jobs.pop(job_id, None)
 
 
+def test_normalize_wallbox_drops_legacy_protocol_version():
+    cfg = {
+        "ev": {
+            "wallbox": {
+                "enabled": True,
+                "protocol_version": "9.9",
+                "poll_interval_s": 45,
+            },
+        },
+    }
+    normalize_wallbox_config(cfg)
+    wb = cfg["ev"]["wallbox"]
+    assert "protocol_version" not in wb
+
+
 def test_normalize_wallbox_clamps_poll_interval():
     cfg = {
         "ev": {
