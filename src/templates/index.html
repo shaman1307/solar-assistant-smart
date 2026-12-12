@@ -1776,6 +1776,9 @@
     .power-management-chart #fc-y-axis .dash-chart-axis-label {
       font-size: 10px;
     }
+    .ev-wallbox-status.hidden {
+      display: none;
+    }
     .ev-charging-panel {
       width: 100%;
       container-type: inline-size;
@@ -3181,6 +3184,7 @@
             <span class="text-xs text-gray-500 ev-kw-label">kW</span>
           </div>
         </div>
+        <p id="ev-wallbox-status" class="ev-wallbox-status text-xs text-gray-600 mt-2 hidden" aria-live="polite"></p>
       </div>
         <div id="ev-time-clock" class="ev-time-clock hidden" aria-hidden="true">
           <div class="ev-time-clock-backdrop" data-ev-clock-dismiss="1"></div>
@@ -5497,8 +5501,35 @@ function fitCompactUiTypography() {
   });
 }
 
+function renderEvWallboxStatus(payload) {
+  const el = document.getElementById('ev-wallbox-status');
+  if (!el) return;
+  const wb = payload?.wallbox;
+  if (!wb?.enabled) {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.classList.remove('hidden');
+  if (!wb.configured) {
+    el.textContent = 'Wallbox: enabled — add ~/.solar-smart/feyree_secret.json on the Pi';
+    return;
+  }
+  const live = wb.live;
+  if (!live) {
+    el.textContent = `Wallbox: polling… · today recorded ${wb.today_measured_kwh ?? 0} kWh (read-only)`;
+    return;
+  }
+  const stateLabel = live.is_charging
+    ? `charging ${live.power_kw ?? '?'} kW`
+    : (live.device_state || 'idle');
+  const sess = live.session_kwh != null ? ` · session ${live.session_kwh} kWh` : '';
+  el.textContent = `Wallbox: ${stateLabel}${sess} · today recorded ${wb.today_measured_kwh ?? 0} kWh (read-only)`;
+}
+
 function initEvChargingPanel(payload) {
   evChargingPayload = payload || evChargingPayload;
+  renderEvWallboxStatus(evChargingPayload);
   bindEvTimeClockPopover();
   if (!evPanelBound) {
     evPanelBound = true;

@@ -7,3 +7,4 @@ apscheduler>=3.10.4
 # py-solar-assistant requires Python >=3.12 per PyPI metadata, but the wheel
 # is pure Python and works on 3.11.  Install with --ignore-requires-python.
 py-solar-assistant>=0.2.1
+tinytuya>=1.17.0

@@ -21,7 +21,7 @@ _LEGACY_EV_JSON = BASE_DIR / "data" / "ev_charging.json"
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 
 # Monthly history totals mirrored from payload JSON (schema v2+).
 _MONTH_HISTORY_TOTAL_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -109,6 +109,12 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS plan_day_archive (
+            day TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ev_measured_q15 (
             day TEXT PRIMARY KEY,
             payload_json TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -316,6 +322,8 @@ def _apply_schema_migrations(conn: sqlite3.Connection, from_version: int) -> Non
         _migrate_to_v6(conn)
     if from_version < 7:
         _migrate_to_v7(conn)
+    if from_version < 8:
+        _migrate_to_v8(conn)
     conn.execute(
         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
         (str(_SCHEMA_VERSION),),
@@ -334,6 +342,88 @@ def _migrate_to_v7(conn: sqlite3.Connection) -> None:
         """
     )
     log.info("SQLite schema migrated to v7 (plan_day_archive)")
+
+
+def _migrate_to_v8(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ev_measured_q15 (
+            day TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    log.info("SQLite schema migrated to v8 (ev_measured_q15)")
+
+
+def get_meta_value(key: str) -> str | None:
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (key,),
+        ).fetchone()
+    if not row:
+        return None
+    return str(row["value"])
+
+
+def set_meta_value(key: str, value: str) -> None:
+    with _lock:
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+        conn.commit()
+
+
+def load_ev_measured_q15(day: str) -> dict[str, Any] | None:
+    with _lock:
+        conn = _connect()
+        row = conn.execute(
+            "SELECT payload_json FROM ev_measured_q15 WHERE day = ?",
+            (day,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["payload_json"])
+    except json.JSONDecodeError as exc:
+        log.warning("ev_measured_q15 JSON corrupt for %s: %s", day, exc)
+        return None
+
+
+def save_ev_measured_q15(day: str, payload: dict[str, Any]) -> None:
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with _lock:
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO ev_measured_q15(day, payload_json, updated_at)
+            VALUES(?, ?, ?)
+            ON CONFLICT(day) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+            """,
+            (day, body, _now_iso()),
+        )
+        conn.commit()
+
+
+def prune_ev_measured_before(cutoff_day: str) -> int:
+    with _lock:
+        conn = _connect()
+        cur = conn.execute(
+            "DELETE FROM ev_measured_q15 WHERE day < ?",
+            (cutoff_day,),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
 
 
 def _now_iso() -> str:

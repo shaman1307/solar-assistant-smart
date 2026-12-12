@@ -44,6 +44,8 @@ $files = @(
     "scripts\build_horizon_mask.py",
     "src\forecast_cache.py",
     "src\ev_charging.py",
+    "src\ev_measured.py",
+    "src\feyree_wallbox.py",
     "src\rce.py",
     "src\timer_plan.py",
     "src\simulation.py",
