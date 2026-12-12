@@ -124,19 +124,18 @@ Daily files: `logs/YYYY/MM/YYYY-MM-DD.log` (Europe/Warsaw).
 
 Copies app code and reloads `smart`. **`sa-config.yaml` on the Pi is not overwritten.**
 
-Place the Feyree Tuya secret file on the Pi manually (never commit it):
+Place the Feyree Tuya secret file on the Pi manually (never commit it). Only `device_id` and `local_key` are required; IP and protocol version come from a LAN scan and are cached in SQLite meta (`feyree_device_ip` / `feyree_device_version`). Optional `device_id` in `sa-config.yaml` overrides the file.
 
 ```bash
 mkdir -p ~/.solar-smart
 nano ~/.solar-smart/feyree_secret.json
+chmod 600 ~/.solar-smart/feyree_secret.json
 ```
 
 ```json
 {
   "device_id": "bf155fa1deb77f1dd2afnq",
-  "local_key": "YOUR_TUYA_LOCAL_KEY",
-  "ip": "192.168.8.132",
-  "version": "3.5"
+  "local_key": "<16-char key from Tuya API Explorer>"
 }
 ```
 
