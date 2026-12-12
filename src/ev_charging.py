@@ -413,7 +413,18 @@ def build_effective_ev_q15(
     planned = build_ev_q15(session)
     if not ev_meas.measured_day_has_coverage(date_str):
         return planned
-    return ev_meas.resolved_ev_energy_q15(date_str, planned)
+    live_power: float | None = None
+    try:
+        from .feyree_wallbox import get_last_live_state
+
+        live = get_last_live_state()
+        if live and live.get("power_kw") is not None:
+            live_power = float(live["power_kw"])
+    except Exception:
+        live_power = None
+    return ev_meas.resolved_ev_energy_q15(
+        date_str, planned, now=now, live_power_kw=live_power,
+    )
 
 
 def ev_energy_q15_for_history(date_str: str, today_str: str, cfg: dict) -> list[float]:

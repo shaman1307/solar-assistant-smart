@@ -191,6 +191,51 @@ def sum_covered_energy_between(t_start: datetime, t_end: datetime) -> float:
     return total
 
 
+def sum_measured_energy_between(t_start: datetime, t_end: datetime) -> float:
+    """Sum stored q15 bucket energy for slots overlapping [t_start, t_end)."""
+    if t_end <= t_start:
+        return 0.0
+    total = 0.0
+    cursor = t_start
+    seen: set[tuple[str, int]] = set()
+    while cursor < t_end:
+        slot_start, slot_end = _slot_bounds(cursor)
+        date_str = cursor.strftime("%Y-%m-%d")
+        slot = q15_index_from_datetime(cursor)
+        key = (date_str, slot)
+        if key not in seen and slot_end > t_start and slot_start < t_end:
+            seen.add(key)
+            total += get_measured_energy_q15(date_str)[slot]
+        cursor = slot_end
+    return total
+
+
+def _iter_slots_touching_range(
+    t_start: datetime,
+    t_end: datetime,
+) -> list[tuple[str, int, datetime, datetime]]:
+    """(date_str, slot, overlap_start, overlap_end) for each q15 slot touched."""
+    if t_end <= t_start:
+        return []
+    out: list[tuple[str, int, datetime, datetime]] = []
+    cursor = _floor_q15(t_start)
+    end_floor = _floor_q15(t_end)
+    if t_end > end_floor + timedelta(minutes=Q15_MINUTES):
+        end_cursor = end_floor + timedelta(minutes=Q15_MINUTES)
+    else:
+        end_cursor = end_floor
+    while cursor <= end_cursor and cursor < t_end:
+        slot_start, slot_end = _slot_bounds(cursor)
+        overlap_start = max(t_start, slot_start)
+        overlap_end = min(t_end, slot_end)
+        if overlap_end > overlap_start:
+            date_str = overlap_start.strftime("%Y-%m-%d")
+            slot = q15_index_from_datetime(overlap_start)
+            out.append((date_str, slot, overlap_start, overlap_end))
+        cursor += timedelta(minutes=Q15_MINUTES)
+    return out
+
+
 def distribute_energy_on_uncovered(
     t_start: datetime,
     t_end: datetime,
@@ -251,6 +296,50 @@ def distribute_energy_on_uncovered(
     return changed
 
 
+def distribute_energy_uniform_interval(
+    t_start: datetime,
+    t_end: datetime,
+    total_kwh: float,
+    *,
+    power_kw: float | None = None,
+    mark_covered: bool = True,
+) -> bool:
+    """Spread *total_kwh* evenly over wall-clock time across every q15 slice in [t_start, t_end)."""
+    if total_kwh <= 0 or t_end <= t_start:
+        return False
+    total_s = (t_end - t_start).total_seconds()
+    if total_s <= 0:
+        return False
+
+    day_cache: dict[str, dict[str, Any]] = {}
+    changed = False
+    for date_str, slot, overlap_start, overlap_end in _iter_slots_touching_range(
+        t_start, t_end,
+    ):
+        overlap_s = (overlap_end - overlap_start).total_seconds()
+        if overlap_s <= 0:
+            continue
+        kwh = total_kwh * (overlap_s / total_s)
+        payload = day_cache.get(date_str)
+        if payload is None:
+            payload = _load_day_payload(date_str)
+            day_cache[date_str] = payload
+        payload["energy_kwh_q15"][slot] = round(
+            payload["energy_kwh_q15"][slot] + kwh, 6,
+        )
+        if power_kw is not None and power_kw > 0:
+            payload["power_kw_q15"][slot] = round(
+                max(payload["power_kw_q15"][slot], power_kw), 3,
+            )
+        if mark_covered:
+            payload["covered_q15"][slot] = True
+        changed = True
+
+    for date_str, payload in day_cache.items():
+        _save_day_payload(date_str, payload)
+    return changed
+
+
 def distribute_energy_over_range(
     t_start: datetime,
     t_end: datetime,
@@ -259,7 +348,7 @@ def distribute_energy_over_range(
     power_kw: float | None = None,
     mark_covered: bool = True,
 ) -> bool:
-    return distribute_energy_on_uncovered(
+    return distribute_energy_uniform_interval(
         t_start, t_end, total_kwh, power_kw=power_kw, mark_covered=mark_covered,
     )
 
@@ -358,22 +447,23 @@ def _run_session_backfill(
     session_start: datetime,
     now: datetime,
     session_kwh: float,
-    power_kw: float,
+    power_kw: float | None,
     session_epoch: int,
 ) -> bool:
+    """One-off session-start fill: uncovered time only (PR #8), idempotent via poll state."""
     if _backfill_already_done(
         state, session_epoch=session_epoch, session_start=session_start, through=now,
     ):
         return False
 
-    already = sum_covered_energy_between(session_start, now)
-    missing = max(0.0, session_kwh - already)
+    stored = sum_measured_energy_between(session_start, now)
+    missing = max(0.0, session_kwh - stored)
     changed = False
     if missing > 0.01 and _uncovered_seconds(session_start, now) > 0:
         changed = distribute_energy_on_uncovered(
-            session_start, now, missing, power_kw=power_kw or None,
+            session_start, now, missing, power_kw=power_kw,
         )
-    else:
+    elif missing <= 0.01:
         changed = mark_covered_range(session_start, now)
 
     state["backfill_epoch"] = session_epoch
@@ -382,16 +472,110 @@ def _run_session_backfill(
     return changed
 
 
+def _reconcile_slot_allowed(
+    date_str: str,
+    slot: int,
+    session_start: datetime,
+) -> bool:
+    """Do not extend energy on days before the session began."""
+    start_date = session_start.strftime("%Y-%m-%d")
+    if date_str < start_date:
+        return False
+    if date_str > start_date:
+        return True
+    return slot >= q15_index_from_datetime(session_start)
+
+
+def _reconcile_session_energy(
+    session_start: datetime,
+    now: datetime,
+    session_kwh: float,
+    *,
+    power_kw: float | None,
+) -> bool:
+    """If stored session sum is below dp112, fill deficits without double-counting."""
+    stored = sum_measured_energy_between(session_start, now)
+    missing = session_kwh - stored
+    if missing <= 0.01:
+        return False
+
+    total_session_s = (now - session_start).total_seconds()
+    if total_session_s <= 0:
+        return False
+
+    deficits: list[tuple[str, int, float]] = []
+    for date_str, slot, overlap_start, overlap_end in _iter_slots_touching_range(
+        session_start, now,
+    ):
+        if not _reconcile_slot_allowed(date_str, slot, session_start):
+            continue
+        overlap_s = (overlap_end - overlap_start).total_seconds()
+        expected = session_kwh * (overlap_s / total_session_s)
+        actual = _load_day_payload(date_str)["energy_kwh_q15"][slot]
+        deficit = expected - actual
+        if deficit > 1e-4:
+            deficits.append((date_str, slot, deficit))
+
+    changed = False
+    if deficits:
+        total_deficit = sum(d for _, _, d in deficits)
+        day_cache: dict[str, dict[str, Any]] = {}
+        for date_str, slot, deficit in deficits:
+            add_kwh = missing * (deficit / total_deficit)
+            payload = day_cache.get(date_str)
+            if payload is None:
+                payload = _load_day_payload(date_str)
+                day_cache[date_str] = payload
+            payload["energy_kwh_q15"][slot] = round(
+                payload["energy_kwh_q15"][slot] + add_kwh, 6,
+            )
+            if power_kw is not None and power_kw > 0:
+                payload["power_kw_q15"][slot] = round(
+                    max(payload["power_kw_q15"][slot], power_kw), 3,
+                )
+            payload["covered_q15"][slot] = True
+            changed = True
+        for date_str, payload in day_cache.items():
+            _save_day_payload(date_str, payload)
+    else:
+        changed = distribute_energy_on_uncovered(
+            session_start, now, missing, power_kw=power_kw,
+        )
+    return changed
+
+
 def resolved_ev_energy_q15(
     date_str: str,
     planned_q15: list[float],
+    *,
+    now: datetime | None = None,
+    live_power_kw: float | None = None,
 ) -> list[float]:
+    now = now or now_warsaw()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=WARSAW)
     measured = get_measured_energy_q15(date_str)
     covered = get_covered_q15(date_str)
     out: list[float] = []
+    today_str = now.strftime("%Y-%m-%d")
+    current_slot = current_q15_index(now)
+    slot_start, slot_end = _slot_bounds(now)
     for i in range(Q15_PER_DAY):
         if covered[i]:
-            out.append(measured[i])
+            val = measured[i]
+            if (
+                date_str == today_str
+                and i == current_slot
+                and now < slot_end - timedelta(seconds=1)
+            ):
+                elapsed_s = (now - slot_start).total_seconds()
+                remain_s = max(0.0, (slot_end - now).total_seconds())
+                planned_kwh = planned_q15[i] if i < len(planned_q15) else 0.0
+                plan_kw = (planned_kwh * 4.0) if planned_kwh > 0 else 0.0
+                kw = live_power_kw if live_power_kw and live_power_kw > 0 else plan_kw
+                if kw > 0 and remain_s > 0:
+                    val = round(val + kw * (remain_s / 3600.0), 6)
+            out.append(val)
         else:
             p = planned_q15[i] if i < len(planned_q15) else 0.0
             out.append(round(float(p), 6))
@@ -408,6 +592,7 @@ def apply_wallbox_poll(
     *,
     gap_seconds: float = 180.0,
 ) -> bool:
+    del gap_seconds  # dp112 deltas use last successful poll only; gap length does not matter.
     now = now or now_warsaw()
     if now.tzinfo is None:
         now = now.replace(tzinfo=WARSAW)
@@ -427,7 +612,6 @@ def apply_wallbox_poll(
         session_reset = (
             last_sess_f is not None and session_kwh < last_sess_f - _SESSION_DROP_KWH
         )
-        gap = last_at is not None and (now - last_at).total_seconds() > gap_seconds
 
         changed = False
 
@@ -437,33 +621,45 @@ def apply_wallbox_poll(
             state["backfill_epoch"] = None
             state["backfill_session_start"] = None
             state["backfill_completed_through"] = None
+            state["session_start_at"] = None
             last_at = None
             last_sess_f = None
 
-        if last_at is None or gap or session_reset:
-            if is_charging and session_kwh > 0.01 and duration is not None:
-                session_start = now - duration
-                changed |= _run_session_backfill(
-                    state,
-                    session_start=session_start,
-                    now=now,
-                    session_kwh=session_kwh,
-                    power_kw=power_kw,
-                    session_epoch=session_epoch,
+        session_start: datetime | None = None
+        if is_charging and duration is not None:
+            session_start = now - duration
+            if state.get("session_start_at") is None:
+                state["session_start_at"] = session_start.isoformat()
+
+        has_prior_poll = (
+            last_at is not None and last_sess_f is not None and not session_reset
+        )
+
+        if is_charging and has_prior_poll:
+            delta = session_kwh - last_sess_f
+            if delta > 0.0005:
+                # Poll-to-poll: always spread across [last_at, now], even partly covered slots.
+                changed |= distribute_energy_uniform_interval(
+                    last_at, now, delta, power_kw=power_kw or None,
                 )
-            elif last_at is not None:
+            else:
                 changed |= mark_covered_range(last_at, now)
-        else:
-            if is_charging and last_sess_f is not None:
-                delta = session_kwh - last_sess_f
-                if delta > 0.0005:
-                    changed |= distribute_energy_on_uncovered(
-                        last_at, now, delta, power_kw=power_kw or None,
-                    )
-                else:
-                    changed |= mark_covered_range(last_at, now)
-            elif not is_charging:
-                changed |= mark_covered_range(last_at, now)
+        elif is_charging and session_start is not None and session_kwh > 0.01:
+            changed |= _run_session_backfill(
+                state,
+                session_start=session_start,
+                now=now,
+                session_kwh=session_kwh,
+                power_kw=power_kw or None,
+                session_epoch=session_epoch,
+            )
+        elif last_at is not None:
+            changed |= mark_covered_range(last_at, now)
+
+        if is_charging and session_start is not None and session_kwh > 0.01:
+            changed |= _reconcile_session_energy(
+                session_start, now, session_kwh, power_kw=power_kw or None,
+            )
 
         state["last_poll_at"] = now.isoformat()
         state["last_session_kwh"] = round(session_kwh, 4)
