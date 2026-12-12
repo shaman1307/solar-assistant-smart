@@ -56,12 +56,17 @@ def _write_secret(path: Path, **overrides) -> None:
     data = {
         "device_id": "bf155fa1deb77f1dd2afnq",
         "local_key": "test-local-key",
-        "ip": "192.168.8.132",
-        "version": "3.5",
     }
     data.update(overrides)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _prime_lan_meta(ip: str = "192.168.8.132", version: str = "3.5") -> None:
+    from src.sqlite_store import set_meta_value
+
+    set_meta_value("feyree_device_ip", ip)
+    set_meta_value("feyree_device_version", version)
 
 
 def test_parse_status_charging():
@@ -79,6 +84,7 @@ def test_poll_records_energy_and_refresh_flag(tmp_path, monkeypatch):
     secret = tmp_path / "feyree_secret.json"
     _write_secret(secret)
     cfg = _cfg(tmp_path, secret)
+    _prime_lan_meta()
 
     _FakeDevice.instances.clear()
     _FakeDevice.fail_next = False
@@ -285,6 +291,84 @@ def test_protocol_fallback_when_cached_version_fails(tmp_path, monkeypatch):
     assert fb.poll_wallbox_once(cfg)["ok"] is True
     assert tried[0] == 3.5
     assert 3.4 in tried
+
+
+def test_legacy_secret_extra_keys_ignored_and_file_not_rewritten(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    secret = tmp_path / "feyree_secret.json"
+    before = {
+        "device_id": "bf155fa1deb77f1dd2afnq",
+        "local_key": "test-local-key",
+        "ip": "192.168.8.132",
+        "version": "3.5",
+        "product_id": "legacy-extra",
+        "name": "EV charger",
+    }
+    secret.write_text(json.dumps(before), encoding="utf-8")
+    cfg = _cfg(tmp_path, secret)
+
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _FakeDevice(**kw))
+    monkeypatch.setattr(fb, "_scan_devices", lambda: {})
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+
+    assert fb.poll_wallbox_once(cfg)["ok"] is True
+    after = json.loads(secret.read_text(encoding="utf-8"))
+    assert after == before
+
+
+def test_config_device_id_overrides_secret_file(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret, device_id="file-only-id")
+    cfg = _cfg(tmp_path, secret)
+    cfg["ev"]["wallbox"]["device_id"] = "cfg-wins-id"
+    _prime_lan_meta()
+
+    scanned_for: list[str] = []
+
+    def _scan():
+        scanned_for.append("scan")
+        return {
+            "x": {"gwId": "cfg-wins-id", "ip": "192.168.8.132", "version": "3.5"},
+        }
+
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _FakeDevice(**kw))
+    monkeypatch.setattr(fb, "_scan_devices", _scan)
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+    monkeypatch.setattr(fb, "_rescan_allowed", lambda _c: True)
+    from src.sqlite_store import set_meta_value
+
+    set_meta_value("feyree_device_ip", "")
+    set_meta_value("feyree_device_version", "")
+
+    assert fb.poll_wallbox_once(cfg)["ok"] is True
+    assert fb._device_id(cfg, fb.load_secrets(cfg) or {}) == "cfg-wins-id"
+
+
+def test_minimal_secret_load_accepts_extra_keys(tmp_path):
+    secret = tmp_path / "feyree_secret.json"
+    secret.write_text(
+        json.dumps({
+            "device_id": "bf155fa1deb77f1dd2afnq",
+            "local_key": "key16charsxxxxxx",
+            "category": "cz",
+            "product_id": "ignored",
+        }),
+        encoding="utf-8",
+    )
+    cfg = _cfg(tmp_path, secret)
+    loaded = fb.load_secrets(cfg)
+    assert loaded is not None
+    assert loaded["local_key"] == "key16charsxxxxxx"
+    assert "product_id" not in loaded
+    assert "category" not in loaded
+    assert loaded.get("_legacy_ip") is None
 
 
 def test_wallbox_disabled_without_secrets(tmp_path):
