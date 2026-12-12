@@ -33,6 +33,8 @@ from .simulation import compute_balance_delta
 log = logging.getLogger(__name__)
 
 CHARGE_SPREAD_HOURS = 8
+WALLBOX_JOB_ID = "feyree_wallbox_poll"
+_app_scheduler: AsyncIOScheduler | None = None
 
 # Last quarter plan refresh outcome — GET /api/hourly-sync/status.
 _last_hourly_sync: dict[str, Any] = {
@@ -222,6 +224,45 @@ async def _balance_job() -> None:
     log.info("Balance job complete (hour boundary sync handles SA timer + work mode).")
 
 
+def bind_scheduler(scheduler: AsyncIOScheduler) -> None:
+    """Register the process-wide scheduler (for runtime job sync after config save)."""
+    global _app_scheduler
+    _app_scheduler = scheduler
+
+
+def sync_wallbox_poll_job(cfg: dict) -> None:
+    """Add, reschedule, or remove the wallbox poll job to match config (no restart)."""
+    sched = _app_scheduler
+    if sched is None:
+        return
+    from .feyree_wallbox import poll_interval_s, wallbox_enabled
+
+    job = sched.get_job(WALLBOX_JOB_ID)
+    if not wallbox_enabled(cfg):
+        if job is not None:
+            sched.remove_job(WALLBOX_JOB_ID)
+            log.info("Feyree wallbox poll stopped (disabled in config)")
+        return
+
+    interval_s = poll_interval_s(cfg)
+    trigger = IntervalTrigger(seconds=interval_s, timezone="Europe/Warsaw")
+    if job is None:
+        sched.add_job(
+            run_wallbox_poll,
+            trigger=trigger,
+            id=WALLBOX_JOB_ID,
+            replace_existing=True,
+            misfire_grace_time=interval_s,
+            max_instances=1,
+            coalesce=True,
+        )
+        log.info("Feyree wallbox poll started (every %ss)", interval_s)
+        return
+    job.reschedule(trigger=trigger)
+    job.modify(misfire_grace_time=interval_s)
+    log.info("Feyree wallbox poll rescheduled (every %ss)", interval_s)
+
+
 async def run_wallbox_poll() -> dict[str, Any]:
     """Read-only Feyree wallbox telemetry; refresh forecast load when energy changes."""
     from .feyree_wallbox import poll_wallbox_once, poll_interval_s, wallbox_enabled
@@ -269,22 +310,8 @@ def create_scheduler(cfg: dict) -> AsyncIOScheduler:
         max_instances=1,
         coalesce=True,
     )
-    from .feyree_wallbox import poll_interval_s, wallbox_enabled
-
-    if wallbox_enabled(cfg):
-        interval_s = poll_interval_s(cfg)
-        scheduler.add_job(
-            run_wallbox_poll,
-            trigger=IntervalTrigger(seconds=interval_s, timezone="Europe/Warsaw"),
-            id="feyree_wallbox_poll",
-            replace_existing=True,
-            misfire_grace_time=interval_s,
-            max_instances=1,
-            coalesce=True,
-        )
-        log.info(
-            "Scheduler: Feyree wallbox read-only poll every %ss", interval_s,
-        )
+    bind_scheduler(scheduler)
+    sync_wallbox_poll_job(cfg)
 
     log.info(
         "Scheduler: month_history at 00:05; forecast cache + balance Δ at 23:59; plan refresh + SA sync at "

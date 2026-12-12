@@ -2694,6 +2694,36 @@
           <input name="ev.max_power_kw" type="number" step="0.1" min="0" required value="11"
             class="w-full max-w-xs bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 focus:outline-none focus:border-amber-500" />
         </div>
+        <div class="border-t border-gray-100 pt-4 space-y-3">
+          <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider">Feyree wallbox (read-only)</p>
+          <label class="flex items-center gap-3 cursor-pointer">
+            <input type="checkbox" id="ev-wallbox-enabled" class="rounded border-gray-300 text-amber-500 focus:ring-amber-500" />
+            <span class="text-sm text-gray-900">Poll wallbox over LAN (telemetry only — never starts/stops charging)</span>
+          </label>
+          <p class="text-xs text-gray-500">Tuya <code class="text-gray-600">local_key</code> stays in the secret file on the Pi, not in this form. Saving applies the poll job immediately (no service restart).</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="text-xs text-gray-500 block mb-1">Poll interval (seconds)</label>
+              <input name="ev.wallbox.poll_interval_s" type="number" min="15" max="120" step="1" placeholder="45"
+                class="w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 focus:outline-none focus:border-amber-500" />
+            </div>
+            <div>
+              <label class="text-xs text-gray-500 block mb-1">Tuya protocol version</label>
+              <input name="ev.wallbox.protocol_version" type="text" placeholder="3.5"
+                class="w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 focus:outline-none focus:border-amber-500" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="text-xs text-gray-500 block mb-1">Device ID</label>
+              <input name="ev.wallbox.device_id" type="text" placeholder="bf155fa1deb77f1dd2afnq"
+                class="w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 font-mono text-xs focus:outline-none focus:border-amber-500" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="text-xs text-gray-500 block mb-1">Secret file path</label>
+              <input name="ev.wallbox.secret_file" type="text" placeholder="~/.solar-smart/feyree_secret.json"
+                class="w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900 font-mono text-xs focus:outline-none focus:border-amber-500" />
+            </div>
+          </div>
+        </div>
       </fieldset>
 
       <!-- Energy arbitrage model -->
@@ -6293,6 +6323,8 @@ function populateForm(cfg) {
   const debugEnabled = cfg.debug_tab_enabled !== false;
   if (debugTabEl) debugTabEl.checked = debugEnabled;
   applyDebugTabVisibility(debugEnabled);
+  const wallboxEl = document.getElementById('ev-wallbox-enabled');
+  if (wallboxEl) wallboxEl.checked = cfg.ev?.wallbox?.enabled === true;
   if (simData) updateSimTableHeaders(simData);
 }
 
@@ -6328,6 +6360,9 @@ async function saveConfig(event) {
   } else {
     delete updated.active_template;
   }
+  if (!updated.ev) updated.ev = {};
+  if (!updated.ev.wallbox) updated.ev.wallbox = {};
+  updated.ev.wallbox.enabled = document.getElementById('ev-wallbox-enabled')?.checked === true;
   const res = await fetch('api/config', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},

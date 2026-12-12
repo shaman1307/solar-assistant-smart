@@ -140,7 +140,7 @@ nano ~/.solar-smart/feyree_secret.json
 }
 ```
 
-In `sa-config.yaml`, under `ev.wallbox`, set `enabled: true`. Solar Smart polls the charger read-only (`DeviceState` / `DeviceKw` / `DeviceKwh` DPs) and records measured kWh per 15-minute slot in SQLite. The optimizer treats that energy as EV load and subtracts it from IHDB house load when building the weekday consumption baseline.
+Enable polling in **Configuration → EV Power → Feyree wallbox**, or set `ev.wallbox.enabled: true` in `sa-config.yaml`. Saving in the UI starts or stops the poller without restarting `smart.service`. Solar Smart polls the charger read-only (`DeviceState` / `DeviceKw` / `DeviceKwh` DPs) and records measured kWh per 15-minute slot in SQLite. The optimizer treats that energy as EV load and subtracts it from IHDB house load when building the weekday consumption baseline.
 
 ## Local development (Windows)
 
