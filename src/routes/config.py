@@ -22,6 +22,9 @@ from ..inverter_setting_alarm import alarm_status, set_test_alarm
 from ..plan_simulation import hourly_plan_refresh
 from ..simulation_config import normalize_battery_power_limits
 from ..timer_plan import normalize_timer_forbidden
+from ..scheduler import run_wallbox_poll, sync_wallbox_poll_job
+from ..wallbox_config import normalize_wallbox_config
+from ..feyree_wallbox import wallbox_enabled
 from ..sqlite_store import (
     delete_config_template,
     get_installed_default_template,
@@ -217,7 +220,15 @@ async def api_save_config(body: dict) -> dict[str, str]:
     ts = body.setdefault("timer_schedule", {})
     if isinstance(ts, dict):
         ts["forbidden"] = normalize_timer_forbidden(ts.get("forbidden"))
+    normalize_wallbox_config(body)
+    was_wallbox = wallbox_enabled(existing)
     save_config(body)
+    sync_wallbox_poll_job(body)
+    if wallbox_enabled(body) and not was_wallbox:
+        try:
+            await run_wallbox_poll()
+        except Exception:
+            log.exception("Initial wallbox poll after enable failed")
     await _refresh_after_config_change()
     return {"status": "saved"}
 

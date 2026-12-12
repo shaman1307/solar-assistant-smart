@@ -143,9 +143,8 @@ def compute_weekday_load_profile(target_date_str: str, cfg: dict) -> tuple[list[
         else:
             ten_min = [float(v or 0.0) for v in ten_min]
         q15 = aggregate_10min_to_q15(ten_min)
-        hist = ev.session_for_history_subtract(date_str, today_str, cfg)
-        if hist:
-            ev_q15 = ev.build_ev_q15(hist)
+        ev_q15 = ev.ev_energy_q15_for_history(date_str, today_str, cfg)
+        if any(v > 0 for v in ev_q15):
             q15 = [max(0.0, round(q15[i] - ev_q15[i], 6)) for i in range(Q15_PER_DAY)]
         q15_samples.append(q15)
 
@@ -395,8 +394,9 @@ def refresh_effective_metrics(cfg: dict, dates: list[str]) -> dict[str, Any]:
             load_q15, load_hourly = compute_weekday_load_profile(date_str, cfg)
             _set_metric_effective(load_metric, load_hourly, load_q15)
             load_metric["base_source"] = "weekday_samples_trimmed_v1"
-        session = ev.session_for_load_add(date_str, today_str, tomorrow_str, cfg)
-        ev_q15 = ev.build_ev_q15(session)
+        ev_q15 = ev.build_effective_ev_q15(
+            date_str, cfg, today_str=today_str, tomorrow_str=tomorrow_str,
+        )
         _apply_load_effective(load_metric, ev_q15)
 
         pv_metric = days[date_str]["pv"]

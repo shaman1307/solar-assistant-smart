@@ -1,0 +1,213 @@
+"""Feyree read-only wallbox integration (mocked tinytuya)."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from src import feyree_wallbox as fb
+from src import ev_charging as ev
+from src.ev_measured import get_measured_energy_q15, record_charging_sample
+
+
+class _FakeDevice:
+    instances: list["_FakeDevice"] = []
+    fail_next = False
+
+    def __init__(self, device_id, ip, local_key, version=3.5, **_kw):
+        self.device_id = device_id
+        self.ip = ip
+        self.local_key = local_key
+        self.version = version
+        _FakeDevice.instances.append(self)
+
+    def status(self):
+        if _FakeDevice.fail_next:
+            raise OSError("timeout")
+        return {
+            "dps": {
+                "101": "charing",
+                "109": 71,
+                "112": 151,
+                "110": 266,
+                "120": "02:09:26",
+            }
+        }
+
+
+def _cfg(tmp_path: Path, secret_file: Path) -> dict:
+    return {
+        "ev": {
+            "max_power_kw": 11.0,
+            "wallbox": {
+                "enabled": True,
+                "poll_interval_s": 30,
+                "device_id": "bf155fa1deb77f1dd2afnq",
+                "protocol_version": "3.5",
+                "secret_file": str(secret_file),
+            },
+        },
+    }
+
+
+def _write_secret(path: Path, **overrides) -> None:
+    data = {
+        "device_id": "bf155fa1deb77f1dd2afnq",
+        "local_key": "test-local-key",
+        "ip": "192.168.8.132",
+        "version": "3.5",
+    }
+    data.update(overrides)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_parse_status_charging():
+    parsed = fb.parse_status_payload({"101": "charing", "109": 71, "112": 151})
+    assert parsed["is_charging"] is True
+    assert parsed["power_kw"] == pytest.approx(7.1, abs=0.01)
+    assert parsed["session_kwh"] == pytest.approx(15.1, abs=0.01)
+
+
+def test_poll_records_energy_and_refresh_flag(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret)
+    cfg = _cfg(tmp_path, secret)
+
+    _FakeDevice.instances.clear()
+    _FakeDevice.fail_next = False
+    monkeypatch.setattr(fb, "_device_factory", lambda **kw: _FakeDevice(**kw))
+    monkeypatch.setattr(fb, "_scan_devices", lambda: {})
+
+    now = datetime(2026, 12, 11, 10, 15, 0)
+    monkeypatch.setattr(fb, "now_warsaw", lambda: now)
+    monkeypatch.setattr("src.ev_measured.now_warsaw", lambda: now)
+
+    first = fb.poll_wallbox_once(cfg)
+    assert first["ok"] is True
+    assert first["live"]["is_charging"] is True
+
+    later = datetime(2026, 12, 11, 10, 16, 30)
+    monkeypatch.setattr(fb, "now_warsaw", lambda: later)
+    monkeypatch.setattr("src.ev_measured.now_warsaw", lambda: later)
+    monkeypatch.setattr(fb, "_last_poll_at", now)
+
+    second = fb.poll_wallbox_once(cfg)
+    assert second["ok"] is True
+    assert second.get("energy_recorded") is True
+    q15 = get_measured_energy_q15("2026-12-11")
+    assert sum(q15) > 0.05
+
+
+def test_ip_rescan_on_read_failure(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    secret = tmp_path / "feyree_secret.json"
+    _write_secret(secret, ip="192.168.8.1")
+    cfg = _cfg(tmp_path, secret)
+
+    calls: list[str] = []
+
+    class _Flaky(_FakeDevice):
+        def status(self):
+            calls.append(self.ip)
+            if self.ip == "192.168.8.1":
+                raise OSError("no route")
+            return super().status()
+
+    monkeypatch.setattr(
+        fb,
+        "_device_factory",
+        lambda **kw: _Flaky(**kw),
+    )
+    monkeypatch.setattr(
+        fb,
+        "_scan_devices",
+        lambda: {
+            "x": {"gwId": "bf155fa1deb77f1dd2afnq", "ip": "192.168.8.132"},
+        },
+    )
+    monkeypatch.setattr(fb, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+    monkeypatch.setattr(fb, "_rescan_allowed", lambda _c: True)
+
+    result = fb.poll_wallbox_once(cfg)
+    assert result["ok"] is True
+    assert "192.168.8.132" in calls
+
+
+def test_build_effective_ev_q15_uses_measured_past(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    cfg = {"ev": {"max_power_kw": 11.0}}
+    today = "2026-12-11"
+    monkeypatch.setattr(
+        ev,
+        "now_warsaw",
+        lambda: datetime(2026, 12, 11, 14, 30),
+    )
+
+    record_charging_sample(kw=7.0, hours=0.25, now=datetime(2026, 12, 11, 10, 0))
+    ev.set_session(today, {
+        "night": {"enabled": True, "start": "00:00", "end": "04:00", "power_kw": 5},
+        "extra": {"enabled": False, "start": "13:00", "end": "15:00", "power_kw": 5},
+        "day": {"enabled": False, "start": "22:00", "end": "00:00", "power_kw": 5},
+    }, cfg)
+
+    eff = ev.build_effective_ev_q15(today, cfg)
+    planned = ev.build_ev_q15(ev.get_session(today, cfg))
+    slot = (14 * 60 + 30) // 15
+    assert eff[40] > 0  # ~10:00 measured bucket
+    assert eff[slot] >= planned[slot]
+
+
+def test_ev_history_prefers_measured_over_planned_session(tmp_path, monkeypatch):
+    db_path = tmp_path / "solar_smart.db"
+    monkeypatch.setattr("src.sqlite_store._DB_PATH", db_path)
+    monkeypatch.setattr("src.sqlite_store._conn", None)
+
+    cfg = {"ev": {"max_power_kw": 11.0}}
+    hist_day = "2026-12-04"
+    monkeypatch.setattr(ev, "now_warsaw", lambda: datetime(2026, 12, 11, 12, 0))
+    hist_session = ev.normalize_session({
+        "night": {"enabled": True, "start": "00:00", "end": "04:00", "power_kw": 5},
+        "extra": {"enabled": False, "start": "13:00", "end": "15:00", "power_kw": 5},
+        "day": {"enabled": False, "start": "22:00", "end": "00:00", "power_kw": 5},
+    }, cfg)
+    store = ev.load_store()
+    store.update({"version": 2, "anchor_date": "2026-12-11", "history": {hist_day: hist_session}})
+    ev.save_store(store)
+
+    from src.sqlite_store import save_ev_measured_q15
+
+    energy = [0.0] * 96
+    energy[10] = 3.5
+    save_ev_measured_q15(hist_day, {"energy_kwh_q15": energy, "power_kw_q15": energy})
+
+    q15 = ev.ev_energy_q15_for_history(hist_day, "2026-12-11", cfg)
+    assert q15[10] == pytest.approx(3.5)
+    assert sum(q15) == pytest.approx(3.5)
+
+
+def test_wallbox_disabled_without_secrets(tmp_path):
+    cfg = {
+        "ev": {
+            "wallbox": {
+                "enabled": True,
+                "secret_file": str(tmp_path / "missing.json"),
+            },
+        },
+    }
+    result = fb.poll_wallbox_once(cfg)
+    assert result["ok"] is False
+    assert result.get("error") == "secrets_not_configured"
