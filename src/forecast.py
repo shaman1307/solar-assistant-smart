@@ -724,9 +724,6 @@ def _assemble_forecast(
     base_today = _make_day(today_pv, today_load)
     base_today["pv_q15"] = [round(v, 6) for v in today_pv_q15_merged]
     base_today["load_q15"] = [round(v, 6) for v in today_load_q15]
-    base_today["load_house_q15"] = [
-        round(v, 6) for v in list((day_t.get("load") or {}).get("base_q15") or today_load_q15)
-    ]
     base_today["pv_forecast"] = [round(v, 3) for v in today_pv_cached]
     base_today["pv_forecast_q15"] = [round(v, 6) for v in today_pv_forecast_q15]
     today_unshaded = unshaded_pv_q15(
@@ -740,9 +737,6 @@ def _assemble_forecast(
     base_tomorrow = _make_day(tomorrow_pv, tomorrow_load)
     base_tomorrow["pv_q15"] = [round(v, 6) for v in tomorrow_pv_q15]
     base_tomorrow["load_q15"] = [round(v, 6) for v in tomorrow_load_q15]
-    base_tomorrow["load_house_q15"] = [
-        round(v, 6) for v in list((day_tm.get("load") or {}).get("base_q15") or tomorrow_load_q15)
-    ]
     base_tomorrow["pv_forecast"] = list(tomorrow_pv)
     base_tomorrow["pv_forecast_q15"] = [round(v, 6) for v in tomorrow_pv_forecast_q15]
     tomorrow_unshaded = unshaded_pv_q15(
