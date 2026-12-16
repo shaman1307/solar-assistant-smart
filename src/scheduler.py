@@ -34,7 +34,6 @@ log = logging.getLogger(__name__)
 
 CHARGE_SPREAD_HOURS = 8
 WALLBOX_JOB_ID = "feyree_wallbox_poll"
-WALLBOX_RECORD_JOB_ID = "feyree_wallbox_charge_record"
 _app_scheduler: AsyncIOScheduler | None = None
 
 # Last quarter plan refresh outcome — GET /api/hourly-sync/status.
@@ -236,21 +235,13 @@ def sync_wallbox_poll_job(cfg: dict) -> None:
     sched = _app_scheduler
     if sched is None:
         return
-    from .feyree_wallbox import (
-        charge_record_check_interval_s,
-        needs_charge_record_poll_job,
-        poll_interval_s,
-        wallbox_enabled,
-    )
+    from .feyree_wallbox import poll_interval_s, wallbox_enabled
 
     job = sched.get_job(WALLBOX_JOB_ID)
-    record_job = sched.get_job(WALLBOX_RECORD_JOB_ID)
     if not wallbox_enabled(cfg):
         if job is not None:
             sched.remove_job(WALLBOX_JOB_ID)
             log.info("Feyree wallbox poll stopped (disabled in config)")
-        if record_job is not None:
-            sched.remove_job(WALLBOX_RECORD_JOB_ID)
         return
 
     interval_s = poll_interval_s(cfg)
@@ -266,35 +257,10 @@ def sync_wallbox_poll_job(cfg: dict) -> None:
             coalesce=True,
         )
         log.info("Feyree wallbox poll started (every %ss)", interval_s)
-    else:
-        job.reschedule(trigger=trigger)
-        job.modify(misfire_grace_time=interval_s)
-        log.info("Feyree wallbox poll rescheduled (every %ss)", interval_s)
-
-    record_interval_s = charge_record_check_interval_s(cfg)
-    if needs_charge_record_poll_job(cfg):
-        record_trigger = IntervalTrigger(
-            seconds=record_interval_s, timezone="Europe/Warsaw",
-        )
-        if record_job is None:
-            sched.add_job(
-                run_wallbox_poll,
-                trigger=record_trigger,
-                id=WALLBOX_RECORD_JOB_ID,
-                replace_existing=True,
-                misfire_grace_time=record_interval_s,
-                max_instances=1,
-                coalesce=True,
-            )
-            log.info(
-                "Feyree charge-record LAN check started (every %ss)", record_interval_s,
-            )
-        else:
-            record_job.reschedule(trigger=record_trigger)
-            record_job.modify(misfire_grace_time=record_interval_s)
-    elif record_job is not None:
-        sched.remove_job(WALLBOX_RECORD_JOB_ID)
-        log.info("Feyree charge-record LAN check removed (main poll <= %ss)", record_interval_s)
+        return
+    job.reschedule(trigger=trigger)
+    job.modify(misfire_grace_time=interval_s)
+    log.info("Feyree wallbox poll rescheduled (every %ss)", interval_s)
 
 
 async def run_wallbox_poll() -> dict[str, Any]:

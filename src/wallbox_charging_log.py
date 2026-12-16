@@ -14,7 +14,6 @@ log = logging.getLogger(__name__)
 DP25_SCALE = 100.0
 SESSION_START_TOLERANCE = timedelta(minutes=25)
 IDLE_NEW_SESSION_GAP = timedelta(minutes=45)
-CHARGE_RECORD_CHECK_INTERVAL_S = 900
 RECORD_WAIT_TIMEOUT = timedelta(hours=4)
 END_DURATION_CROSSCHECK = timedelta(minutes=20)
 

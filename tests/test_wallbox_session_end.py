@@ -300,22 +300,33 @@ def test_no_false_end_while_dp25_and_log_unchanged(sqlite_db):
     assert last_completed_wallbox_session() is None
 
 
-def test_charge_record_job_when_poll_slower_than_15min():
-    from apscheduler.triggers.interval import IntervalTrigger
-
-    from src.scheduler import (
-        WALLBOX_JOB_ID,
-        WALLBOX_RECORD_JOB_ID,
-        bind_scheduler,
-        sync_wallbox_poll_job,
+def test_record_check_runs_while_idle_not_charging(sqlite_db):
+    """Completed-session detection must run when dp101 is not charing."""
+    start = _dt(2026, 12, 16, 22, 0, 1)
+    stop = _dt(2026, 12, 17, 0, 0)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=10.0, session_duration="02:00:00"),
+        now=stop,
     )
-    from tests.test_wallbox_config_ui import _FakeScheduler
-
-    sched = _FakeScheduler()
-    bind_scheduler(sched)  # type: ignore[arg-type]
-    sync_wallbox_poll_job({"ev": {"wallbox": {"enabled": True, "poll_interval_s": 3600}}})
-    assert WALLBOX_RECORD_JOB_ID in sched.jobs
-    assert sched.jobs[WALLBOX_RECORD_JOB_ID].trigger.interval.total_seconds() == 900
-    sync_wallbox_poll_job({"ev": {"wallbox": {"enabled": True, "poll_interval_s": 45}}})
-    assert WALLBOX_RECORD_JOB_ID not in sched.jobs
-    assert isinstance(sched.jobs[WALLBOX_JOB_ID].trigger, IntervalTrigger)
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            device_state="finish",
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=2899,
+        ),
+        now=stop + timedelta(minutes=15),
+    )
+    assert last_completed_wallbox_session() is None
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            device_state="connect",
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=1000,
+        ),
+        now=stop + timedelta(minutes=30),
+    )
+    assert last_completed_wallbox_session() is not None

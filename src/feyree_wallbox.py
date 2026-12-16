@@ -23,7 +23,6 @@ _SCALE_DIVISOR = 10.0
 _DEFAULT_DEVICE_ID = "bf155fa1deb77f1dd2afnq"
 _DEFAULT_SECRET_PATH = Path.home() / ".solar-smart" / "feyree_secret.json"
 _DEFAULT_POLL_S = 45
-CHARGE_RECORD_CHECK_INTERVAL_S = 900
 _DEFAULT_RESCAN_COOLDOWN_S = 300
 _META_IP_KEY = "feyree_device_ip"
 _META_VERSION_KEY = "feyree_device_version"
@@ -62,17 +61,6 @@ def poll_interval_s(cfg: dict) -> int:
     except (TypeError, ValueError):
         v = _DEFAULT_POLL_S
     return max(15, min(v, 3600))
-
-
-def charge_record_check_interval_s(cfg: dict) -> int:
-    """Minimum LAN interval for dp25 + charging-log (session-end) checks."""
-    del cfg
-    return CHARGE_RECORD_CHECK_INTERVAL_S
-
-
-def needs_charge_record_poll_job(cfg: dict) -> bool:
-    """Extra read-only job when main poll interval is slower than 15 minutes."""
-    return poll_interval_s(cfg) > CHARGE_RECORD_CHECK_INTERVAL_S
 
 
 def _secret_path(cfg: dict) -> Path:
@@ -494,7 +482,6 @@ def wallbox_api_section(cfg: dict) -> dict[str, Any]:
         "cached_protocol_version": _cached_protocol_version(),
         "live": live,
         "last_completed_session": last_completed_wallbox_session(),
-        "charge_record_check_interval_s": charge_record_check_interval_s(cfg),
         "today_measured_kwh": measured_kwh,
         "today_measured_q15_kwh": get_measured_energy_q15(today),
         "today_measured_q15_kw": get_measured_power_kw_q15(today),
