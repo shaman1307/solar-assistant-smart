@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 DP25_SCALE = 100.0
 SESSION_START_TOLERANCE = timedelta(minutes=25)
+IDLE_NEW_SESSION_GAP = timedelta(minutes=45)
 RECORD_WAIT_TIMEOUT = timedelta(hours=4)
 END_DURATION_CROSSCHECK = timedelta(minutes=20)
 
@@ -126,6 +127,22 @@ def is_junk_log_record(record: dict[str, Any]) -> bool:
         if not start_raw or start_raw.startswith("00"):
             return True
     return False
+
+
+def log_record_trusted_for_session(
+    record: dict[str, Any] | None,
+    session_start: datetime,
+) -> bool:
+    """Non-junk log row whose start time matches the tracked session."""
+    if not record or is_junk_log_record(record):
+        return False
+    rec_start = parse_log_start_datetime(record.get("start_time_raw"))
+    if rec_start is None:
+        return False
+    return (
+        abs((rec_start - session_start).total_seconds())
+        <= SESSION_START_TOLERANCE.total_seconds()
+    )
 
 
 def record_energy_kwh(

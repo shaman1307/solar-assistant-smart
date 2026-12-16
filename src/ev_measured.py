@@ -11,11 +11,13 @@ from typing import Any
 from .influxdb import WARSAW, now_warsaw
 from .wallbox_charging_log import (
     END_DURATION_CROSSCHECK,
+    IDLE_NEW_SESSION_GAP,
     RECORD_WAIT_TIMEOUT,
     enrich_parsed_wallbox,
     is_junk_log_record,
     log_dp_changes,
     log_record_matches_session,
+    log_record_trusted_for_session,
     log_record_signature,
     parse_ctime_delta,
     parse_log_end_datetime,
@@ -402,12 +404,11 @@ def resolve_session_end_time(
     last_charging_at: datetime | None = None,
 ) -> tuple[datetime, str]:
     """Pick session end time for finalize; method is record, duration, or energy."""
-    record = record or {}
-    if is_junk_log_record(record):
-        record = {}
-    rec_start = parse_log_start_datetime(record.get("start_time_raw")) or session_start
+    trusted = log_record_trusted_for_session(record, session_start)
+    eff = dict(record) if trusted and record else {}
+    rec_start = parse_log_start_datetime(eff.get("start_time_raw")) or session_start
     end_record = parse_log_end_datetime(
-        record.get("end_time_raw"), session_start=rec_start,
+        eff.get("end_time_raw"), session_start=rec_start,
     )
     if end_record is not None and end_record > session_start:
         return end_record, "record"
@@ -418,7 +419,7 @@ def resolve_session_end_time(
     end_energy = session_end_from_slot_energy(
         session_start, target_kwh, max_end=max_end,
     )
-    dur = parse_ctime_delta(record.get("charging_time"))
+    dur = parse_ctime_delta(eff.get("charging_time")) if trusted else None
     end_duration = (rec_start + dur) if dur is not None else None
 
     if end_energy is not None:
@@ -439,8 +440,8 @@ def resolve_session_end_time(
         return end_duration, "duration"
 
     if last_charging_at is not None and last_charging_at > session_start:
-        return last_charging_at, "energy"
-    return observed_at, "energy"
+        return last_charging_at, "last_charging_poll"
+    return observed_at, "last_charging_poll"
 
 
 def finalize_session_to_target(
@@ -615,6 +616,8 @@ def _empty_poll_state() -> dict[str, Any]:
         "last_logged_dps": {},
         "last_charging_poll_at": None,
         "awaiting_completed_record_since": None,
+        "awaiting_record_warned": False,
+        "awaiting_record_long_warned": False,
     }
 
 
@@ -810,12 +813,26 @@ def _maybe_begin_new_session(
     session_start: datetime | None,
     duration: timedelta | None,
     now: datetime,
+    charge_energy_once_raw: int | None,
 ) -> None:
-    if not is_charging or session_start is None:
+    if not is_charging:
         return
+    if session_start is None:
+        session_start = now
     stored = _parse_iso(state.get("session_start_at"))
     if stored is None:
         completed = state.get("last_completed_session")
+        if isinstance(completed, dict):
+            last25 = state.get("last_seen_dp25_raw")
+            if (
+                last25 is not None
+                and charge_energy_once_raw is not None
+                and int(charge_energy_once_raw) != int(last25)
+            ):
+                log.debug(
+                    "Feyree dp25 changed without active session; deferring track start",
+                )
+                return
         prev_end = (
             _parse_iso(completed.get("ended_at"))
             if isinstance(completed, dict)
@@ -835,6 +852,9 @@ def _maybe_begin_new_session(
         state["backfill_epoch"] = None
         state["backfill_session_start"] = None
         state["backfill_completed_through"] = None
+        state["awaiting_completed_record_since"] = None
+        state["awaiting_record_warned"] = False
+        state["awaiting_record_long_warned"] = False
         return
     drift_s = (session_start - stored).total_seconds()
     if drift_s > 600:
@@ -939,7 +959,7 @@ def _process_completed_session_signals(
         if target is not None and target > 0.01:
             sig = f"dp25:{raw25}"
             log_rec = parsed.get("charge_log") or {}
-            if is_junk_log_record(log_rec):
+            if not log_record_trusted_for_session(log_rec, session_start):
                 log_rec = None
             changed |= _finalize_on_completed_record(
                 state,
@@ -1028,10 +1048,7 @@ def apply_wallbox_poll(
         session_epoch = int(state.get("session_epoch") or 0)
         changed = False
 
-        changed |= _process_completed_session_signals(
-            state, parsed, now=now, power_kw=power_kw or None,
-        )
-        session_epoch = int(state.get("session_epoch") or session_epoch)
+        raw25 = parsed.get("charge_energy_once_raw")
 
         _maybe_begin_new_session(
             state,
@@ -1039,7 +1056,15 @@ def apply_wallbox_poll(
             session_start=session_start,
             duration=duration,
             now=now,
+            charge_energy_once_raw=(
+                int(raw25) if raw25 is not None else None
+            ),
         )
+
+        changed |= _process_completed_session_signals(
+            state, parsed, now=now, power_kw=power_kw or None,
+        )
+        session_epoch = int(state.get("session_epoch") or session_epoch)
         tracked_start = _parse_iso(state.get("session_start_at")) or session_start
 
         has_prior_poll = last_at is not None and last_sess_f is not None
@@ -1088,15 +1113,27 @@ def apply_wallbox_poll(
             if state.get("awaiting_completed_record_since") is None:
                 state["awaiting_completed_record_since"] = now.isoformat()
             waiting_from = _parse_iso(state.get("awaiting_completed_record_since"))
-            if (
-                waiting_from is not None
-                and (now - waiting_from) >= RECORD_WAIT_TIMEOUT
-            ):
-                log.warning(
-                    "Feyree awaiting completed-session record since %s (%s); still polling",
-                    waiting_from.isoformat(),
-                    state.get("session_start_at"),
-                )
+            if waiting_from is not None:
+                idle = now - waiting_from
+                if (
+                    idle >= IDLE_NEW_SESSION_GAP
+                    and not state.get("awaiting_record_warned")
+                ):
+                    log.warning(
+                        "Feyree awaiting completed-session record since %s (%s)",
+                        waiting_from.isoformat(),
+                        state.get("session_start_at"),
+                    )
+                    state["awaiting_record_warned"] = True
+                elif (
+                    idle >= RECORD_WAIT_TIMEOUT
+                    and not state.get("awaiting_record_long_warned")
+                ):
+                    log.warning(
+                        "Feyree still no completed-session record after %s; keep polling",
+                        state.get("session_start_at"),
+                    )
+                    state["awaiting_record_long_warned"] = True
 
         state["last_poll_at"] = now.isoformat()
         state["last_session_kwh"] = round(session_kwh, 4)
