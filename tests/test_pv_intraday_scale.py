@@ -20,8 +20,9 @@ def test_reference_mppt_follows_flagged_block(monkeypatch):
     q15 = [0.1] * 96
     scaled, k = intraday_scaled_pv_q15(_cfg(True, False), _RADIATION, "2026-11-15", q15, 60)
     assert seen == [2]
-    assert k == 0.5
-    assert scaled[70] == 0.05
+    # Raw actual/forecast is 0.5; half of that error is 0.75.
+    assert k == 0.75
+    assert scaled[70] == 0.075
     scaled, k = intraday_scaled_pv_q15(_cfg(False, False), _RADIATION, "2026-11-15", q15, 60)
     assert (scaled, k) == (q15, 1.0)
     assert seen == [2]
@@ -36,9 +37,10 @@ def test_scale_uses_window_before_slot_and_holds_after_until_slot():
     actual = [v * 0.8 for v in ref]
     factors = pv_scale_factors(ref, actual, until_slot=44)
     assert factors[33] == 1.0
-    assert factors[40] == 0.8
-    assert factors[44] == 0.8
-    assert factors[80] == 0.8
+    # Raw ratio 0.8, damped halfway toward 1.
+    assert factors[40] == 0.9
+    assert factors[44] == 0.9
+    assert factors[80] == 0.9
 
 
 def test_scale_ignores_missing_and_weak_slots():
@@ -51,3 +53,11 @@ def test_scale_ignores_missing_and_weak_slots():
     assert factors[40] == 1.0
     actual[35] = 3.0
     assert pv_scale_factors(ref, actual, until_slot=96)[40] == PV_SCALE_MAX
+
+
+def test_raw_double_does_not_double_the_plan():
+    ref = _series(32, 64, 1.0)
+    actual = [v * 2.0 for v in ref]
+    factors = pv_scale_factors(ref, actual, until_slot=44)
+    assert factors[40] == PV_SCALE_MAX
+    assert factors[40] == 1.25
