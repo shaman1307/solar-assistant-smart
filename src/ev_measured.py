@@ -11,7 +11,6 @@ from typing import Any
 from .influxdb import WARSAW, now_warsaw
 from .wallbox_charging_log import (
     END_DURATION_CROSSCHECK,
-    IDLE_NEW_SESSION_GAP,
     RECORD_WAIT_TIMEOUT,
     enrich_parsed_wallbox,
     is_junk_log_record,
@@ -404,6 +403,8 @@ def resolve_session_end_time(
 ) -> tuple[datetime, str]:
     """Pick session end time for finalize; method is record, duration, or energy."""
     record = record or {}
+    if is_junk_log_record(record):
+        record = {}
     rec_start = parse_log_start_datetime(record.get("start_time_raw")) or session_start
     end_record = parse_log_end_datetime(
         record.get("end_time_raw"), session_start=rec_start,
@@ -814,9 +815,21 @@ def _maybe_begin_new_session(
         return
     stored = _parse_iso(state.get("session_start_at"))
     if stored is None:
-        if state.get("last_completed_session") and (
-            duration is None or duration > timedelta(minutes=20)
+        completed = state.get("last_completed_session")
+        prev_end = (
+            _parse_iso(completed.get("ended_at"))
+            if isinstance(completed, dict)
+            else None
+        )
+        if (
+            prev_end is not None
+            and session_start < prev_end - timedelta(minutes=5)
         ):
+            log.warning(
+                "Feyree Ctime start %s before last finalized end %s; not tracking session",
+                session_start.isoformat(),
+                prev_end.isoformat(),
+            )
             return
         state["session_start_at"] = session_start.isoformat()
         state["backfill_epoch"] = None
@@ -925,13 +938,16 @@ def _process_completed_session_signals(
         target = once_kwh
         if target is not None and target > 0.01:
             sig = f"dp25:{raw25}"
+            log_rec = parsed.get("charge_log") or {}
+            if is_junk_log_record(log_rec):
+                log_rec = None
             changed |= _finalize_on_completed_record(
                 state,
                 now=now,
                 target_kwh=target,
                 source="charge_energy_once",
                 signature=sig,
-                record=parsed.get("charge_log"),
+                record=log_rec,
                 power_kw=power_kw,
             )
 

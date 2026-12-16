@@ -300,6 +300,86 @@ def test_no_false_end_while_dp25_and_log_unchanged(sqlite_db):
     assert last_completed_wallbox_session() is None
 
 
+def test_new_session_tracked_after_finalize_even_with_long_ctime_first_poll(sqlite_db):
+    """15 min (or longer) poll gap: first charging poll may already show >20 min Ctime."""
+    import json
+    from src.sqlite_store import get_meta_value
+
+    old_start = _dt(2026, 12, 15, 20, 0)
+    old_end = _dt(2026, 12, 15, 22, 0)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=10.0, session_duration="02:00:00"),
+        now=old_end,
+    )
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=1000,
+        ),
+        now=old_end.replace(minute=5),
+    )
+    completed = last_completed_wallbox_session()
+    assert completed is not None
+
+    first_poll = _dt(2026, 12, 16, 22, 30)
+    apply_wallbox_poll(
+        _poll_payload(
+            session_kwh=3.5,
+            session_duration="00:30:00",
+            charge_energy_once_raw=1000,
+        ),
+        now=first_poll,
+    )
+    state = json.loads(get_meta_value("feyree_poll_state"))
+    tracked = state.get("session_start_at")
+    assert tracked is not None
+    assert _parse_iso(tracked) == _dt(2026, 12, 16, 22, 0)
+
+
+def _parse_iso(ts: str):
+    from datetime import datetime
+    return datetime.fromisoformat(ts)
+
+
+def test_dp25_finalize_uses_energy_walk_not_junk_log_duration(sqlite_db):
+    start = _dt(2026, 12, 10, 20, 0)
+    end = _dt(2026, 12, 10, 21, 30)
+    apply_wallbox_poll(
+        _poll_payload(
+            session_kwh=10.5,
+            session_duration="01:30:00",
+            charge_log={
+                "start_time_raw": "00-01-01 01:00:15",
+                "charging_time": "00:00:14",
+                "energy_raw": "  0.0kWh",
+                "serial": "JUNK",
+            },
+        ),
+        now=end,
+    )
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=1050,
+            charge_log={
+                "start_time_raw": "00-01-01 01:00:15",
+                "charging_time": "00:00:14",
+                "energy_raw": "  0.0kWh",
+                "serial": "JUNK",
+            },
+        ),
+        now=end.replace(minute=10),
+    )
+    done = last_completed_wallbox_session()
+    assert done is not None
+    assert done["end_time_method"] == "energy"
+    assert done["ended_at"] != "2026-12-10T20:00:14+01:00"
+
+
 def test_record_check_runs_while_idle_not_charging(sqlite_db):
     """Completed-session detection must run when dp101 is not charing."""
     start = _dt(2026, 12, 16, 22, 0, 1)
