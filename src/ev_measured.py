@@ -122,6 +122,17 @@ def is_slot_effectively_covered(date_str: str, slot: int) -> bool:
     return bool(payload["covered_q15"][slot])
 
 
+def _slot_has_recorded_energy(date_str: str, slot: int) -> bool:
+    payload = _load_day_payload(date_str)
+    return payload["energy_kwh_q15"][slot] > _LEGACY_ENERGY_EPS
+
+
+def _slot_blocks_backfill(date_str: str, slot: int) -> bool:
+    """Covered with measured energy — do not backfill on top (legacy tail flags are not enough)."""
+    payload = _load_day_payload(date_str)
+    return bool(payload["covered_q15"][slot]) and payload["energy_kwh_q15"][slot] > _LEGACY_ENERGY_EPS
+
+
 def parse_ctime_duration(value: Any) -> timedelta | None:
     if value is None:
         return None
@@ -163,7 +174,7 @@ def _uncovered_segments(t_start: datetime, t_end: datetime) -> list[tuple[dateti
         if overlap_end > overlap_start:
             date_str = overlap_start.strftime("%Y-%m-%d")
             slot = q15_index_from_datetime(overlap_start)
-            if not is_slot_effectively_covered(date_str, slot):
+            if not _slot_blocks_backfill(date_str, slot):
                 segments.append((overlap_start, overlap_end))
         cursor = overlap_end if overlap_end > cursor else slot_end
     return segments
@@ -272,7 +283,7 @@ def distribute_energy_on_uncovered(
             kwh = seg_kwh * frac
             date_str = overlap_start.strftime("%Y-%m-%d")
             slot = q15_index_from_datetime(overlap_start)
-            if is_slot_effectively_covered(date_str, slot):
+            if _slot_blocks_backfill(date_str, slot):
                 cur = nxt
                 continue
             payload = day_cache.get(date_str)
@@ -294,6 +305,58 @@ def distribute_energy_on_uncovered(
     for date_str, payload in day_cache.items():
         _save_day_payload(date_str, payload)
     return changed
+
+
+def _clear_measured_from(t_start: datetime) -> bool:
+    """Drop q15 energy/coverage from *t_start* onward (new wallbox session on the same day)."""
+    if t_start.tzinfo is None:
+        t_start = t_start.replace(tzinfo=WARSAW)
+    day_cache: dict[str, dict[str, Any]] = {}
+    changed = False
+    cursor = _floor_q15(t_start)
+    last_date = cursor.strftime("%Y-%m-%d")
+    day_end = datetime.strptime(last_date, "%Y-%m-%d").replace(
+        hour=23, minute=45, second=0, tzinfo=t_start.tzinfo,
+    ) + timedelta(minutes=Q15_MINUTES)
+    while cursor < day_end:
+        date_str = cursor.strftime("%Y-%m-%d")
+        slot = q15_index_from_datetime(cursor)
+        payload = day_cache.get(date_str)
+        if payload is None:
+            payload = _load_day_payload(date_str)
+            day_cache[date_str] = payload
+        if payload["energy_kwh_q15"][slot] != 0.0 or payload["covered_q15"][slot]:
+            payload["energy_kwh_q15"][slot] = 0.0
+            payload["power_kw_q15"][slot] = 0.0
+            payload["covered_q15"][slot] = False
+            changed = True
+        cursor += timedelta(minutes=Q15_MINUTES)
+    for date_str, payload in day_cache.items():
+        _save_day_payload(date_str, payload)
+    return changed
+
+
+def _wallbox_session_restarted(
+    *,
+    is_charging: bool,
+    duration: timedelta | None,
+    now: datetime,
+    last_at: datetime | None,
+    last_sess_f: float | None,
+    session_kwh: float,
+) -> bool:
+    """Detect dp112 session reset via Ctime when poll state still holds the prior session."""
+    if (
+        not is_charging
+        or duration is None
+        or last_at is None
+        or last_sess_f is None
+    ):
+        return False
+    session_start = now - duration
+    if session_start <= last_at - timedelta(seconds=20):
+        return False
+    return session_kwh + _SESSION_DROP_KWH < last_sess_f
 
 
 def distribute_energy_uniform_interval(
@@ -550,6 +613,7 @@ def resolved_ev_energy_q15(
     *,
     now: datetime | None = None,
     live_power_kw: float | None = None,
+    extrapolate_in_progress: bool = False,
 ) -> list[float]:
     now = now or now_warsaw()
     if now.tzinfo is None:
@@ -561,10 +625,11 @@ def resolved_ev_energy_q15(
     current_slot = current_q15_index(now)
     slot_start, slot_end = _slot_bounds(now)
     for i in range(Q15_PER_DAY):
-        if covered[i]:
+        if covered[i] or measured[i] > _LEGACY_ENERGY_EPS:
             val = measured[i]
             if (
-                date_str == today_str
+                extrapolate_in_progress
+                and date_str == today_str
                 and i == current_slot
                 and now < slot_end - timedelta(seconds=1)
             ):
@@ -612,8 +677,21 @@ def apply_wallbox_poll(
         session_reset = (
             last_sess_f is not None and session_kwh < last_sess_f - _SESSION_DROP_KWH
         )
+        if not session_reset:
+            session_reset = _wallbox_session_restarted(
+                is_charging=is_charging,
+                duration=duration,
+                now=now,
+                last_at=last_at,
+                last_sess_f=last_sess_f,
+                session_kwh=session_kwh,
+            )
 
         changed = False
+
+        session_start: datetime | None = None
+        if is_charging and duration is not None:
+            session_start = now - duration
 
         if session_reset:
             session_epoch += 1
@@ -622,14 +700,13 @@ def apply_wallbox_poll(
             state["backfill_session_start"] = None
             state["backfill_completed_through"] = None
             state["session_start_at"] = None
+            if session_start is not None:
+                changed |= _clear_measured_from(session_start)
             last_at = None
             last_sess_f = None
 
-        session_start: datetime | None = None
-        if is_charging and duration is not None:
-            session_start = now - duration
-            if state.get("session_start_at") is None:
-                state["session_start_at"] = session_start.isoformat()
+        if session_start is not None and state.get("session_start_at") is None:
+            state["session_start_at"] = session_start.isoformat()
 
         has_prior_poll = (
             last_at is not None and last_sess_f is not None and not session_reset
@@ -657,9 +734,11 @@ def apply_wallbox_poll(
             changed |= mark_covered_range(last_at, now)
 
         if is_charging and session_start is not None and session_kwh > 0.01:
-            changed |= _reconcile_session_energy(
-                session_start, now, session_kwh, power_kw=power_kw or None,
-            )
+            stored_sess = sum_measured_energy_between(session_start, now)
+            if session_kwh > stored_sess + 0.01:
+                changed |= _reconcile_session_energy(
+                    session_start, now, session_kwh, power_kw=power_kw or None,
+                )
 
         state["last_poll_at"] = now.isoformat()
         state["last_session_kwh"] = round(session_kwh, 4)

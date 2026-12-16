@@ -183,7 +183,7 @@ def _reset_metric_to_base(metric: dict[str, Any]) -> None:
 
 
 def _apply_load_effective(metric: dict[str, Any], ev_q15: list[float]) -> None:
-    """Effective load = base load + EV energy."""
+    """Effective load = base house profile + EV energy (measured or planned)."""
     base_q15 = list(metric.get("base_q15") or [0.0] * Q15_PER_DAY)
     effective_q15 = [round(a + b, 6) for a, b in zip(base_q15, ev_q15)]
     metric["effective_q15"] = effective_q15

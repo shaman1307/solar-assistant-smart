@@ -410,35 +410,27 @@ def build_effective_ev_q15(
     today_str = today_str or now.strftime("%Y-%m-%d")
     tomorrow_str = tomorrow_str or (now + timedelta(days=1)).strftime("%Y-%m-%d")
     session = session_for_load_add(date_str, today_str, tomorrow_str, cfg)
-    planned = build_ev_q15(session)
+    planned = build_ev_q15(session, cfg)
     if not ev_meas.measured_day_has_coverage(date_str):
         return planned
-    live_power: float | None = None
-    try:
-        from .feyree_wallbox import get_last_live_state
-
-        live = get_last_live_state()
-        if live and live.get("power_kw") is not None:
-            live_power = float(live["power_kw"])
-    except Exception:
-        live_power = None
     return ev_meas.resolved_ev_energy_q15(
-        date_str, planned, now=now, live_power_kw=live_power,
+        date_str, planned, now=now, extrapolate_in_progress=False,
     )
 
 
 def ev_energy_q15_for_history(date_str: str, today_str: str, cfg: dict) -> list[float]:
     """EV energy to subtract from IHDB load when building weekday load baseline."""
     hist = session_for_history_subtract(date_str, today_str, cfg)
-    planned = build_ev_q15(hist) if hist else [0.0] * Q15_PER_DAY
+    planned = build_ev_q15(hist, cfg) if hist else [0.0] * Q15_PER_DAY
     if ev_meas.measured_day_has_coverage(date_str):
-        return ev_meas.resolved_ev_energy_q15(date_str, planned)
+        return ev_meas.resolved_ev_energy_q15(date_str, planned, extrapolate_in_progress=False)
     return planned
 
 
-def build_ev_q15(session: dict[str, Any] | None) -> list[float]:
+def build_ev_q15(session: dict[str, Any] | None, cfg: dict | None = None) -> list[float]:
     if not session:
         return [0.0] * Q15_PER_DAY
+    cap_kwh = max_power_kw(cfg or {}) * (Q15_STEP_MIN / 60.0) if cfg else float("inf")
     total = [0.0] * Q15_PER_DAY
     for key in SLOT_KEYS:
         default = SLOT_DEFAULTS[key]
@@ -456,7 +448,9 @@ def build_ev_q15(session: dict[str, Any] | None) -> list[float]:
         if end <= start:
             continue
         slot_q15 = _slot_q15_energy(start, end, power)
-        total = [round(a + b, 6) for a, b in zip(total, slot_q15)]
+        total = [
+            round(min(cap_kwh, a + b), 6) for a, b in zip(total, slot_q15)
+        ]
     return total
 
 
