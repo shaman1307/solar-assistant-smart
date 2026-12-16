@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .ev_measured import CHARGING_DP_STATES, apply_wallbox_poll
+from .wallbox_charging_log import charge_log_from_dps, scaled_dp25
 from .influxdb import now_warsaw
 from .sqlite_store import get_meta_value, set_meta_value
 
@@ -179,6 +180,11 @@ def parse_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
         kw is not None and kw > 0.2 and state_str in ("charing", "wait_charing")
     )
 
+    raw_dps = {str(k): v for k, v in payload.items()}
+    charge_log = charge_log_from_dps(payload)
+    dp25_raw = payload.get("25")
+    once_kwh = scaled_dp25(dp25_raw)
+
     return {
         "device_state": state_str,
         "is_charging": bool(is_charging),
@@ -189,7 +195,11 @@ def parse_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "temperature_c": round(temp_c, 1) if temp_c is not None else None,
         "currents_a": currents,
         "voltages_v": voltages,
-        "raw_dps": {str(k): v for k, v in payload.items()},
+        "charge_energy_once_raw": int(float(dp25_raw)) if dp25_raw is not None else None,
+        "charge_energy_once_kwh": once_kwh,
+        "charge_log": charge_log,
+        "charge_log_page": charge_log.get("page"),
+        "raw_dps": raw_dps,
     }
 
 
@@ -460,6 +470,8 @@ def wallbox_api_section(cfg: dict) -> dict[str, Any]:
     from .ev_measured import get_measured_energy_q15, get_measured_power_kw_q15
 
     measured_kwh = round(sum(get_measured_energy_q15(today)), 2)
+    from .ev_measured import last_completed_wallbox_session
+
     live = get_last_live_state()
     return {
         "enabled": True,
@@ -469,6 +481,7 @@ def wallbox_api_section(cfg: dict) -> dict[str, Any]:
         "cached_ip": _cached_ip(),
         "cached_protocol_version": _cached_protocol_version(),
         "live": live,
+        "last_completed_session": last_completed_wallbox_session(),
         "today_measured_kwh": measured_kwh,
         "today_measured_q15_kwh": get_measured_energy_q15(today),
         "today_measured_q15_kw": get_measured_power_kw_q15(today),
