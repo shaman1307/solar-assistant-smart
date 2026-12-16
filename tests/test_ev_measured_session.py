@@ -343,7 +343,11 @@ def test_production_dec12_timeline_no_dip_and_session_sum(sqlite_db):
         final_sk, abs=0.25,
     )
     resolved = resolved_ev_energy_q15(
-        "2026-12-12", [0.0] * 96, now=final_t, live_power_kw=rate_kw,
+        "2026-12-12",
+        [0.0] * 96,
+        now=final_t,
+        live_power_kw=rate_kw,
+        extrapolate_in_progress=True,
     )
     assert resolved[13] == pytest.approx(1.75, abs=0.15)
 

@@ -4028,7 +4028,9 @@ function forecastChartTotalKwh(day, kind) {
 
 /** Consumption forecast: native q15 profile (steps, EV blocks); fallback to hourly interpolation. */
 function forecastLoadQ15ToKw(day) {
-  const q15 = day?.load_q15;
+  const q15 = (Array.isArray(day?.load_house_q15) && day.load_house_q15.length >= CHART_SLOTS_Q15)
+    ? day.load_house_q15
+    : day?.load_q15;
   if (Array.isArray(q15) && q15.length >= CHART_SLOTS_Q15) {
     return q15EnergyToDisplayKw(q15.slice(0, CHART_SLOTS_Q15));
   }

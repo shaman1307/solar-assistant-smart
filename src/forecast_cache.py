@@ -10,6 +10,7 @@ from typing import Any
 from .config import BASE_DIR, load_config
 from .json_store import atomic_json_save, load_json
 from . import ev_charging as ev
+from . import ev_measured as ev_meas
 from .influxdb import get_load_kwh_10min_for_date_sync, now_warsaw
 
 log = logging.getLogger(__name__)
@@ -182,10 +183,44 @@ def _reset_metric_to_base(metric: dict[str, Any]) -> None:
     metric["total_effective"] = float(metric.get("total_base") or 0.0)
 
 
-def _apply_load_effective(metric: dict[str, Any], ev_q15: list[float]) -> None:
-    """Effective load = base load + EV energy."""
+def _house_baseline_kwh(base_q15: list[float]) -> float:
+    """Typical house-only q15 kWh from the lowest quartile of the weekday profile."""
+    vals = sorted(float(v or 0.0) for v in base_q15)
+    if not vals:
+        return 0.125
+    n = max(1, len(vals) // 4)
+    return round(sum(vals[:n]) / n, 6)
+
+
+def _apply_load_effective(
+    metric: dict[str, Any],
+    ev_q15: list[float],
+    *,
+    planned_ev_q15: list[float],
+    cfg: dict,
+    date_str: str,
+    today_str: str,
+) -> None:
+    """Total planned consumption (house + EV) for simulation; avoid double-counting EV."""
     base_q15 = list(metric.get("base_q15") or [0.0] * Q15_PER_DAY)
-    effective_q15 = [round(a + b, 6) for a, b in zip(base_q15, ev_q15)]
+    house_baseline = _house_baseline_kwh(base_q15)
+    tomorrow_str = (datetime.strptime(today_str, "%Y-%m-%d").date() + timedelta(days=1)).strftime(
+        "%Y-%m-%d",
+    )
+    use_measured_ev = (
+        date_str in (today_str, tomorrow_str)
+        and ev_meas.measured_day_has_coverage(date_str)
+    )
+    effective_q15: list[float] = []
+    for i in range(Q15_PER_DAY):
+        e = float(ev_q15[i] or 0.0)
+        p = float(planned_ev_q15[i] or 0.0)
+        b = float(base_q15[i] or 0.0)
+        if e > 1e-6:
+            b = max(0.0, b - p)
+            if use_measured_ev:
+                b = house_baseline
+        effective_q15.append(round(b + e, 6))
     metric["effective_q15"] = effective_q15
     metric["effective_hourly"] = q15_to_hourly(effective_q15)
     metric["total_effective"] = round(sum(metric["effective_hourly"]), 2)
@@ -394,10 +429,19 @@ def refresh_effective_metrics(cfg: dict, dates: list[str]) -> dict[str, Any]:
             load_q15, load_hourly = compute_weekday_load_profile(date_str, cfg)
             _set_metric_effective(load_metric, load_hourly, load_q15)
             load_metric["base_source"] = "weekday_samples_trimmed_v1"
+        session = ev.session_for_load_add(date_str, today_str, tomorrow_str, cfg)
+        planned_ev = ev.build_ev_q15(session, cfg)
         ev_q15 = ev.build_effective_ev_q15(
             date_str, cfg, today_str=today_str, tomorrow_str=tomorrow_str,
         )
-        _apply_load_effective(load_metric, ev_q15)
+        _apply_load_effective(
+            load_metric,
+            ev_q15,
+            planned_ev_q15=planned_ev,
+            cfg=cfg,
+            date_str=date_str,
+            today_str=today_str,
+        )
 
         pv_metric = days[date_str]["pv"]
         _reset_metric_to_base(pv_metric)

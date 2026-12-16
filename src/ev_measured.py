@@ -550,6 +550,7 @@ def resolved_ev_energy_q15(
     *,
     now: datetime | None = None,
     live_power_kw: float | None = None,
+    extrapolate_in_progress: bool = False,
 ) -> list[float]:
     now = now or now_warsaw()
     if now.tzinfo is None:
@@ -561,10 +562,11 @@ def resolved_ev_energy_q15(
     current_slot = current_q15_index(now)
     slot_start, slot_end = _slot_bounds(now)
     for i in range(Q15_PER_DAY):
-        if covered[i]:
+        if covered[i] or measured[i] > _LEGACY_ENERGY_EPS:
             val = measured[i]
             if (
-                date_str == today_str
+                extrapolate_in_progress
+                and date_str == today_str
                 and i == current_slot
                 and now < slot_end - timedelta(seconds=1)
             ):
