@@ -97,6 +97,12 @@ def test_new_session_at_220001_no_2215_spike_and_sum_matches_dp112(sqlite_db):
                 "session_kwh": _session_kwh_at(t),
                 "power_kw": RATE_KW,
                 "session_duration": _ctime(t),
+                "charge_energy_once_raw": 2899,
+                "charge_log": {
+                    "start_time_raw": "00-01-01 01:00:15",
+                    "energy_raw": "  0.0kWh",
+                    "serial": "U01M02L",
+                },
             },
             now=t,
         )
@@ -128,6 +134,7 @@ def test_backfill_does_not_dump_into_legacy_covered_empty_tail(sqlite_db):
             "session_kwh": 0.9,
             "power_kw": 7.0,
             "session_duration": "00:12:00",
+            "charge_energy_once_raw": 2899,
         },
         now=_dt(22, 12),
     )
