@@ -14,6 +14,9 @@ log = logging.getLogger(__name__)
 DP25_SCALE = 100.0
 SESSION_START_TOLERANCE = timedelta(minutes=25)
 IDLE_NEW_SESSION_GAP = timedelta(minutes=45)
+CHARGE_RECORD_CHECK_INTERVAL_S = 900
+RECORD_WAIT_TIMEOUT = timedelta(hours=4)
+END_DURATION_CROSSCHECK = timedelta(minutes=20)
 
 
 def scaled_dp25(raw: Any) -> float | None:
@@ -53,10 +56,31 @@ def parse_log_start_datetime(value: Any) -> datetime | None:
     return None
 
 
+def parse_log_end_datetime(
+    value: Any,
+    *,
+    session_start: datetime | None = None,
+) -> datetime | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    full = parse_log_start_datetime(text)
+    if full is not None:
+        return full
+    dur = parse_ctime_delta(text)
+    if dur is not None and session_start is not None:
+        return session_start + dur
+    return None
+
+
 def charge_log_from_dps(dps: dict[str, Any]) -> dict[str, Any]:
     """Normalize charging-log fields from raw status DPS."""
+    end_raw = dps.get("133") or dps.get("EndTime")
     return {
         "start_time_raw": dps.get("127") or dps.get("StartTime"),
+        "end_time_raw": end_raw,
         "user_id": str(dps.get("128") or dps.get("UserID") or "").strip(),
         "charging_time": dps.get("129") or dps.get("ChargingTime"),
         "energy_raw": dps.get("130") or dps.get("Energy"),
@@ -124,6 +148,7 @@ def log_record_matches_session(
     *,
     session_start: datetime,
     session_end: datetime | None = None,
+    reference_end: datetime | None = None,
 ) -> bool:
     if is_junk_log_record(record):
         return False
@@ -132,10 +157,11 @@ def log_record_matches_session(
         return False
     if abs((rec_start - session_start).total_seconds()) > SESSION_START_TOLERANCE.total_seconds():
         return False
-    if session_end is not None:
+    ref_end = reference_end or session_end
+    if ref_end is not None:
         dur = parse_ctime_delta(record.get("charging_time"))
         if dur is not None:
-            expected = session_end - session_start
+            expected = ref_end - session_start
             if abs((dur - expected).total_seconds()) > SESSION_START_TOLERANCE.total_seconds():
                 return False
     energy = parse_energy_kwh_string(record.get("energy_raw"))

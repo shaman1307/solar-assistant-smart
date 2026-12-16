@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -180,3 +180,142 @@ def test_midnight_finalize_splits_days(sqlite_db):
     y = sum(get_measured_energy_q15("2026-12-11"))
     t = sum(get_measured_energy_q15("2026-12-12"))
     assert y + t == pytest.approx(3.5, abs=0.2)
+
+
+def test_completed_record_with_explicit_end_time(sqlite_db):
+    start = _dt(2026, 12, 10, 18, 0)
+    recorded_end = _dt(2026, 12, 10, 19, 30)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=8.0, session_duration="01:30:00"),
+        now=recorded_end,
+    )
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=800,
+            charge_log={
+                "start_time_raw": "2026-12-10 18:00:00",
+                "end_time_raw": "2026-12-10 19:30:00",
+                "charging_time": "01:30:00",
+                "energy_raw": "  8.0kWh",
+                "serial": "END1",
+            },
+        ),
+        now=recorded_end.replace(minute=35),
+    )
+    done = last_completed_wallbox_session()
+    assert done is not None
+    assert done["end_time_method"] == "record"
+    assert done["ended_at"].startswith("2026-12-10T19:30")
+
+
+def test_energy_based_end_trims_tail_after_computed_end(sqlite_db):
+    start = _dt(2026, 12, 10, 20, 0)
+    stop = _dt(2026, 12, 10, 22, 0)
+    tail = _dt(2026, 12, 10, 22, 30)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=14.0, session_duration="02:00:00"),
+        now=stop,
+    )
+    energy = get_measured_energy_q15("2026-12-10")
+    assert sum(energy) > 10.0
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=True,
+            session_kwh=14.5,
+            session_duration="02:30:00",
+            charge_energy_once_raw=2899,
+        ),
+        now=tail,
+    )
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=1430,
+        ),
+        now=tail.replace(minute=35),
+    )
+    done = last_completed_wallbox_session()
+    assert done is not None
+    assert done["end_time_method"] in ("energy", "duration", "record")
+    total = sum_measured_energy_between(start, tail)
+    assert total == pytest.approx(14.3, abs=0.25)
+
+
+def test_record_appears_long_after_charging_stopped(sqlite_db):
+    start = _dt(2026, 12, 16, 22, 0, 1)
+    stop = _dt(2026, 12, 17, 0, 5)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=13.5, session_duration="02:05:00"),
+        now=stop,
+    )
+    for offset in (15, 30, 45):
+        apply_wallbox_poll(
+            _poll_payload(
+                is_charging=False,
+                session_kwh=0.0,
+                session_duration="00:00:00",
+                device_state="finish",
+                charge_energy_once_raw=2899,
+            ),
+            now=stop + timedelta(minutes=offset),
+        )
+        assert last_completed_wallbox_session() is None
+
+    late = stop + timedelta(minutes=50)
+    apply_wallbox_poll(
+        _poll_payload(
+            is_charging=False,
+            session_kwh=0.0,
+            session_duration="00:00:00",
+            charge_energy_once_raw=1430,
+            charge_log={
+                "start_time_raw": "2026-12-16 22:00:01",
+                "charging_time": "02:05:00",
+                "energy_raw": "  14.3kWh",
+                "serial": "LATE",
+            },
+        ),
+        now=late,
+    )
+    done = last_completed_wallbox_session()
+    assert done is not None
+    assert done["energy_kwh"] == pytest.approx(14.3, abs=0.05)
+
+
+def test_no_false_end_while_dp25_and_log_unchanged(sqlite_db):
+    start = _dt(2026, 12, 16, 22, 0)
+    for i in range(6):
+        apply_wallbox_poll(
+            _poll_payload(
+                session_kwh=5.0 + i * 0.5,
+                session_duration="01:30:00",
+            ),
+            now=start + timedelta(hours=1, minutes=i * 10),
+        )
+    assert last_completed_wallbox_session() is None
+
+
+def test_charge_record_job_when_poll_slower_than_15min():
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    from src.scheduler import (
+        WALLBOX_JOB_ID,
+        WALLBOX_RECORD_JOB_ID,
+        bind_scheduler,
+        sync_wallbox_poll_job,
+    )
+    from tests.test_wallbox_config_ui import _FakeScheduler
+
+    sched = _FakeScheduler()
+    bind_scheduler(sched)  # type: ignore[arg-type]
+    sync_wallbox_poll_job({"ev": {"wallbox": {"enabled": True, "poll_interval_s": 3600}}})
+    assert WALLBOX_RECORD_JOB_ID in sched.jobs
+    assert sched.jobs[WALLBOX_RECORD_JOB_ID].trigger.interval.total_seconds() == 900
+    sync_wallbox_poll_job({"ev": {"wallbox": {"enabled": True, "poll_interval_s": 45}}})
+    assert WALLBOX_RECORD_JOB_ID not in sched.jobs
+    assert isinstance(sched.jobs[WALLBOX_JOB_ID].trigger, IntervalTrigger)
