@@ -348,3 +348,38 @@ def test_prod_open_session_legacy_awaiting_finalizes_first_idle_poll(sqlite_db):
     state = json.loads(get_meta_value("feyree_poll_state"))
     assert state.get("session_start_at") is None
     assert state.get("awaiting_completed_record_since") is None
+
+
+def test_round_session_end_to_nearest_five_minutes():
+    from src.ev_measured import round_session_end_time
+
+    start = _dt(2026, 12, 16, 22, 0)
+    raw = datetime(2026, 12, 17, 3, 58, 29, 958539, tzinfo=WARSAW)
+    assert round_session_end_time(start, raw) == _dt(2026, 12, 17, 4, 0)
+
+
+def test_round_session_end_never_on_or_before_start():
+    from src.ev_measured import round_session_end_time
+
+    start = _dt(2026, 12, 17, 3, 59, 45)
+    raw = _dt(2026, 12, 17, 4, 0, 5)
+    rounded = round_session_end_time(start, raw)
+    assert rounded > start
+    assert rounded.minute % 5 == 0
+    assert rounded.second == 0
+
+
+def test_finalize_stores_rounded_end_and_session_total_kwh(sqlite_db):
+    start = _dt(2026, 12, 16, 22, 0)
+    last_chg = datetime(2026, 12, 17, 3, 58, 29, 958539, tzinfo=WARSAW)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=42.5, session_duration="05:58:29"),
+        now=last_chg,
+    )
+    _two_idle_polls(42.5, _dt(2026, 12, 17, 4, 0, 30))
+    done = last_completed_wallbox_session()
+    assert done is not None
+    ended = _parse_iso(done["ended_at"])
+    assert ended == _dt(2026, 12, 17, 4, 0)
+    assert done["energy_kwh"] == pytest.approx(42.5, abs=0.01)
+    assert sum_measured_energy_between(start, ended) == pytest.approx(42.5, abs=0.2)

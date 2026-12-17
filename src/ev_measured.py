@@ -381,6 +381,28 @@ def session_end_from_slot_energy(
 
 
 _POWER_STOP_IDLE_POLLS = 2
+_SESSION_END_ROUND_SECONDS = 300  # 5 minutes
+
+
+def round_session_end_time(
+    session_start: datetime,
+    session_end: datetime,
+) -> datetime:
+    """Round session end to the nearest 5-minute wall-clock time (never <= start)."""
+    tz = session_end.tzinfo or session_start.tzinfo or WARSAW
+    if session_end.tzinfo is None:
+        session_end = session_end.replace(tzinfo=tz)
+    if session_start.tzinfo is None:
+        session_start = session_start.replace(tzinfo=tz)
+
+    step = _SESSION_END_ROUND_SECONDS
+    rounded_ts = round(session_end.timestamp() / step) * step
+    rounded = datetime.fromtimestamp(rounded_ts, tz=tz)
+    if rounded <= session_start:
+        start_ts = session_start.timestamp()
+        ceiled_ts = (int(start_ts) // step + 1) * step
+        rounded = datetime.fromtimestamp(ceiled_ts, tz=tz)
+    return rounded
 
 
 def resolve_session_end_on_power_stop(
@@ -859,6 +881,7 @@ def _finalize_wallbox_session(
     if session_end <= session_start:
         session_end = now
         end_method = "energy"
+    session_end = round_session_end_time(session_start, session_end)
     changed = finalize_session_to_target(
         session_start,
         session_end,
