@@ -9,22 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .influxdb import WARSAW, now_warsaw
-from .wallbox_charging_log import (
-    END_DURATION_CROSSCHECK,
-    IDLE_NEW_SESSION_GAP,
-    RECORD_WAIT_TIMEOUT,
-    enrich_parsed_wallbox,
-    is_junk_log_record,
-    log_dp_changes,
-    log_record_matches_session,
-    log_record_trusted_for_session,
-    log_record_signature,
-    parse_ctime_delta,
-    parse_log_end_datetime,
-    parse_log_start_datetime,
-    record_energy_kwh,
-    scaled_dp25,
-)
+from .wallbox_charging_log import enrich_parsed_wallbox, log_dp_changes
 from .sqlite_store import (
     get_meta_value,
     load_ev_measured_q15,
@@ -395,53 +380,31 @@ def session_end_from_slot_energy(
     return None
 
 
-def resolve_session_end_time(
+_POWER_STOP_IDLE_POLLS = 2
+
+
+def resolve_session_end_on_power_stop(
     session_start: datetime,
     target_kwh: float,
-    record: dict[str, Any] | None,
     *,
     observed_at: datetime,
     last_charging_at: datetime | None = None,
+    first_idle_at: datetime | None = None,
 ) -> tuple[datetime, str]:
-    """Pick session end time for finalize; method is record, duration, or energy."""
-    trusted = log_record_trusted_for_session(record, session_start)
-    eff = dict(record) if trusted and record else {}
-    rec_start = parse_log_start_datetime(eff.get("start_time_raw")) or session_start
-    end_record = parse_log_end_datetime(
-        eff.get("end_time_raw"), session_start=rec_start,
-    )
-    if end_record is not None and end_record > session_start:
-        return end_record, "record"
-
-    max_end = observed_at
+    """Estimate session end when charging power drops to zero."""
+    max_end = first_idle_at or observed_at
     if last_charging_at is not None:
-        max_end = max(max_end, last_charging_at + timedelta(minutes=5))
+        max_end = max(max_end, last_charging_at)
     end_energy = session_end_from_slot_energy(
-        session_start, target_kwh, max_end=max_end,
+        session_start,
+        target_kwh,
+        max_end=max_end + timedelta(minutes=5),
     )
-    dur = parse_ctime_delta(eff.get("charging_time")) if trusted else None
-    end_duration = (rec_start + dur) if dur is not None else None
-
     if end_energy is not None:
-        if (
-            end_duration is not None
-            and abs((end_energy - end_duration).total_seconds())
-            > END_DURATION_CROSSCHECK.total_seconds()
-        ):
-            log.info(
-                "Feyree session end energy-walk %s differs from duration %s by >%ss",
-                end_energy.isoformat(),
-                end_duration.isoformat(),
-                int(END_DURATION_CROSSCHECK.total_seconds()),
-            )
         return end_energy, "energy"
-
-    if end_duration is not None and end_duration > session_start:
-        return end_duration, "duration"
-
     if last_charging_at is not None and last_charging_at > session_start:
         return last_charging_at, "last_charging_poll"
-    return observed_at, "last_charging_poll"
+    return (first_idle_at or observed_at), "idle_poll"
 
 
 def finalize_session_to_target(
@@ -610,14 +573,15 @@ def _empty_poll_state() -> dict[str, Any]:
         "backfill_session_start": None,
         "backfill_completed_through": None,
         "last_seen_dp25_raw": None,
-        "last_seen_log_signature": None,
         "last_finalized_signature": None,
         "last_completed_session": None,
         "last_logged_dps": {},
         "last_charging_poll_at": None,
+        "consecutive_idle_polls": 0,
+        "power_stop_target_kwh": None,
+        "first_idle_poll_at": None,
+        # legacy keys ignored after power-stop finalize (migration uses awaiting_* once)
         "awaiting_completed_record_since": None,
-        "awaiting_record_warned": False,
-        "awaiting_record_long_warned": False,
     }
 
 
@@ -813,7 +777,6 @@ def _maybe_begin_new_session(
     session_start: datetime | None,
     duration: timedelta | None,
     now: datetime,
-    charge_energy_once_raw: int | None,
 ) -> None:
     if not is_charging:
         return
@@ -822,17 +785,6 @@ def _maybe_begin_new_session(
     stored = _parse_iso(state.get("session_start_at"))
     if stored is None:
         completed = state.get("last_completed_session")
-        if isinstance(completed, dict):
-            last25 = state.get("last_seen_dp25_raw")
-            if (
-                last25 is not None
-                and charge_energy_once_raw is not None
-                and int(charge_energy_once_raw) != int(last25)
-            ):
-                log.debug(
-                    "Feyree dp25 changed without active session; deferring track start",
-                )
-                return
         prev_end = (
             _parse_iso(completed.get("ended_at"))
             if isinstance(completed, dict)
@@ -852,46 +804,57 @@ def _maybe_begin_new_session(
         state["backfill_epoch"] = None
         state["backfill_session_start"] = None
         state["backfill_completed_through"] = None
-        state["awaiting_completed_record_since"] = None
-        state["awaiting_record_warned"] = False
-        state["awaiting_record_long_warned"] = False
+        _clear_power_stop_pending(state)
         return
     drift_s = (session_start - stored).total_seconds()
     if drift_s > 600:
         log.warning(
-            "Feyree Ctime suggests new session start without completed-session record; "
+            "Feyree Ctime suggests new session start without finalize; "
             "keeping tracked start %s (Ctime start %s)",
             stored.isoformat(),
             session_start.isoformat(),
         )
     elif drift_s < -60:
         log.warning(
-            "Feyree Ctime regressed without completed-session record; keeping start %s",
+            "Feyree Ctime regressed without finalize; keeping start %s",
             stored.isoformat(),
         )
 
 
-def _finalize_on_completed_record(
+def _clear_power_stop_pending(state: dict[str, Any]) -> None:
+    state["consecutive_idle_polls"] = 0
+    state["power_stop_target_kwh"] = None
+    state["first_idle_poll_at"] = None
+    state["awaiting_completed_record_since"] = None
+
+
+def _idle_polls_required_to_finalize(state: dict[str, Any]) -> int:
+    if state.get("awaiting_completed_record_since"):
+        return 1
+    return _POWER_STOP_IDLE_POLLS
+
+
+def _finalize_wallbox_session(
     state: dict[str, Any],
     *,
     now: datetime,
     target_kwh: float,
     source: str,
     signature: str,
-    record: dict[str, Any] | None,
     power_kw: float | None,
+    first_idle_at: datetime | None,
 ) -> bool:
     session_start = _parse_iso(state.get("session_start_at"))
     if session_start is None or target_kwh <= 0.01:
         return False
     if state.get("last_finalized_signature") == signature:
         return False
-    session_end, end_method = resolve_session_end_time(
+    session_end, end_method = resolve_session_end_on_power_stop(
         session_start,
         target_kwh,
-        record,
         observed_at=now,
         last_charging_at=_parse_iso(state.get("last_charging_poll_at")),
+        first_idle_at=first_idle_at,
     )
     if session_end <= session_start:
         session_end = now
@@ -916,19 +879,11 @@ def _finalize_on_completed_record(
         "energy_kwh": round(target_kwh, 4),
         "source": source,
         "session_start_at": session_start.isoformat(),
-        "charge_energy_once_kwh": round(target_kwh, 4),
     }
-    if record:
-        completed["log"] = {
-            "start_time": record.get("start_time_raw"),
-            "end_time": record.get("end_time_raw"),
-            "serial": record.get("serial"),
-            "energy_raw": record.get("energy_raw"),
-        }
     state["last_completed_session"] = completed
     state["last_finalized_signature"] = signature
     state["session_start_at"] = None
-    state["awaiting_completed_record_since"] = None
+    _clear_power_stop_pending(state)
     state["backfill_epoch"] = None
     state["backfill_session_start"] = None
     state["backfill_completed_through"] = None
@@ -936,87 +891,66 @@ def _finalize_on_completed_record(
     return changed
 
 
-def _process_completed_session_signals(
+def _maybe_finalize_on_power_stop(
     state: dict[str, Any],
-    parsed: dict[str, Any],
     *,
     now: datetime,
+    is_charging: bool,
+    session_kwh: float,
+    last_sess_f: float | None,
     power_kw: float | None,
 ) -> bool:
-    changed = False
+    if is_charging:
+        if int(state.get("consecutive_idle_polls") or 0) > 0:
+            _clear_power_stop_pending(state)
+        return False
+
     session_start = _parse_iso(state.get("session_start_at"))
     if session_start is None:
         return False
 
-    raw25 = parsed.get("charge_energy_once_raw")
-    last25 = state.get("last_seen_dp25_raw")
-    once_kwh = parsed.get("charge_energy_once_kwh")
-    if once_kwh is None and raw25 is not None:
-        once_kwh = scaled_dp25(raw25)
+    last_charging = _parse_iso(state.get("last_charging_poll_at"))
+    if last_charging is None and not state.get("awaiting_completed_record_since"):
+        return False
 
-    if raw25 is not None and last25 is not None and int(raw25) != int(last25):
-        target = once_kwh
-        if target is not None and target > 0.01:
-            sig = f"dp25:{raw25}"
-            log_rec = parsed.get("charge_log") or {}
-            if not log_record_trusted_for_session(log_rec, session_start):
-                log_rec = None
-            changed |= _finalize_on_completed_record(
-                state,
-                now=now,
-                target_kwh=target,
-                source="charge_energy_once",
-                signature=sig,
-                record=log_rec,
-                power_kw=power_kw,
-            )
+    idle_polls = int(state.get("consecutive_idle_polls") or 0) + 1
+    state["consecutive_idle_polls"] = idle_polls
 
-    log_rec = parsed.get("charge_log") or {}
-    sig_log = log_record_signature(log_rec)
-    prev_sig = state.get("last_seen_log_signature")
-    if (
-        sig_log
-        and sig_log != prev_sig
-        and not is_junk_log_record(log_rec)
-        and log_record_matches_session(
-            log_rec,
-            session_start=session_start,
-            session_end=now,
-            reference_end=_parse_iso(state.get("last_charging_poll_at")) or now,
-        )
-    ):
-        energy = record_energy_kwh(
-            log_rec, charge_energy_once_kwh=once_kwh,
-        )
-        if energy is not None and energy > 0.01:
-            end_sig = f"log:{sig_log}"
-            if state.get("last_finalized_signature") != end_sig:
-                changed |= _finalize_on_completed_record(
-                    state,
-                    now=now,
-                    target_kwh=energy,
-                    source="charge_log",
-                    signature=end_sig,
-                    record=log_rec,
-                    power_kw=power_kw,
-                )
+    if state.get("power_stop_target_kwh") is None:
+        stop_kwh = session_kwh
+        if last_sess_f is not None and last_sess_f > stop_kwh:
+            stop_kwh = last_sess_f
+        state["power_stop_target_kwh"] = round(stop_kwh, 4)
+        state["first_idle_poll_at"] = now.isoformat()
 
-    if raw25 is not None:
-        state["last_seen_dp25_raw"] = int(raw25)
-    if sig_log:
-        state["last_seen_log_signature"] = sig_log
-    return changed
+    required = _idle_polls_required_to_finalize(state)
+    if idle_polls < required:
+        return False
+
+    target_kwh = float(state.get("power_stop_target_kwh") or 0.0)
+    if target_kwh <= 0.01:
+        return False
+
+    signature = (
+        f"power_stop:{session_start.isoformat()}:{round(target_kwh, 2)}"
+    )
+    first_idle = _parse_iso(state.get("first_idle_poll_at")) or now
+    return _finalize_wallbox_session(
+        state,
+        now=now,
+        target_kwh=target_kwh,
+        source="power_stop",
+        signature=signature,
+        power_kw=power_kw,
+        first_idle_at=first_idle,
+    )
 
 
-def _seed_wallbox_record_baseline(state: dict[str, Any], parsed: dict[str, Any]) -> None:
+def _seed_wallbox_dp25_baseline(state: dict[str, Any], parsed: dict[str, Any]) -> None:
     if state.get("last_seen_dp25_raw") is None:
         raw25 = parsed.get("charge_energy_once_raw")
         if raw25 is not None:
             state["last_seen_dp25_raw"] = int(raw25)
-    log_rec = parsed.get("charge_log") or {}
-    sig = log_record_signature(log_rec)
-    if state.get("last_seen_log_signature") is None and sig:
-        state["last_seen_log_signature"] = sig
 
 
 def apply_wallbox_poll(
@@ -1040,7 +974,7 @@ def apply_wallbox_poll(
     with _lock:
         state = _load_poll_state()
         log_dp_changes(state, parsed)
-        _seed_wallbox_record_baseline(state, parsed)
+        _seed_wallbox_dp25_baseline(state, parsed)
 
         last_at = _parse_iso(state.get("last_poll_at"))
         last_sess = state.get("last_session_kwh")
@@ -1048,22 +982,16 @@ def apply_wallbox_poll(
         session_epoch = int(state.get("session_epoch") or 0)
         changed = False
 
-        raw25 = parsed.get("charge_energy_once_raw")
-
         _maybe_begin_new_session(
             state,
             is_charging=is_charging,
             session_start=session_start,
             duration=duration,
             now=now,
-            charge_energy_once_raw=(
-                int(raw25) if raw25 is not None else None
-            ),
         )
 
-        changed |= _process_completed_session_signals(
-            state, parsed, now=now, power_kw=power_kw or None,
-        )
+        if parsed.get("charge_energy_once_raw") is not None:
+            state["last_seen_dp25_raw"] = int(parsed["charge_energy_once_raw"])
         session_epoch = int(state.get("session_epoch") or session_epoch)
         tracked_start = _parse_iso(state.get("session_start_at")) or session_start
 
@@ -1107,33 +1035,18 @@ def apply_wallbox_poll(
                     tracked_start, now, session_kwh, power_kw=power_kw or None,
                 )
 
+        changed |= _maybe_finalize_on_power_stop(
+            state,
+            now=now,
+            is_charging=is_charging,
+            session_kwh=session_kwh,
+            last_sess_f=last_sess_f,
+            power_kw=power_kw or None,
+        )
+        session_epoch = int(state.get("session_epoch") or session_epoch)
+
         if is_charging:
             state["last_charging_poll_at"] = now.isoformat()
-        elif state.get("session_start_at"):
-            if state.get("awaiting_completed_record_since") is None:
-                state["awaiting_completed_record_since"] = now.isoformat()
-            waiting_from = _parse_iso(state.get("awaiting_completed_record_since"))
-            if waiting_from is not None:
-                idle = now - waiting_from
-                if (
-                    idle >= IDLE_NEW_SESSION_GAP
-                    and not state.get("awaiting_record_warned")
-                ):
-                    log.warning(
-                        "Feyree awaiting completed-session record since %s (%s)",
-                        waiting_from.isoformat(),
-                        state.get("session_start_at"),
-                    )
-                    state["awaiting_record_warned"] = True
-                elif (
-                    idle >= RECORD_WAIT_TIMEOUT
-                    and not state.get("awaiting_record_long_warned")
-                ):
-                    log.warning(
-                        "Feyree still no completed-session record after %s; keep polling",
-                        state.get("session_start_at"),
-                    )
-                    state["awaiting_record_long_warned"] = True
 
         state["last_poll_at"] = now.isoformat()
         state["last_session_kwh"] = round(session_kwh, 4)
