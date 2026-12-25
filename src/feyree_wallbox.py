@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .ev_measured import CHARGING_DP_STATES, apply_wallbox_poll
+from .ev_measured import apply_wallbox_poll
 from .wallbox_charging_log import charge_log_from_dps, scaled_dp25
 from .influxdb import now_warsaw
 from .sqlite_store import get_meta_value, set_meta_value
@@ -176,9 +176,7 @@ def parse_status_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "c": _scaled_int(payload.get("104"), scale=1),
     }
 
-    is_charging = state_str in CHARGING_DP_STATES or (
-        kw is not None and kw > 0.2 and state_str in ("charing", "wait_charing")
-    )
+    is_charging = kw is not None and kw > 0.0
 
     raw_dps = {str(k): v for k, v in payload.items()}
     charge_log = charge_log_from_dps(payload)

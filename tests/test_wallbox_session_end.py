@@ -81,35 +81,39 @@ def test_first_poll_with_existing_dp25_does_not_end_session(sqlite_db):
     assert last_completed_wallbox_session() is None
 
 
-def test_power_stop_finalizes_after_two_idle_polls(sqlite_db):
-    start = _dt(2026, 12, 16, 22, 0, 1)
+def test_power_stop_finalizes_on_first_zero_power_poll(sqlite_db):
+    start = _dt(2026, 12, 16, 22, 0)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=11.6, session_duration="02:00:00"),
+        now=start,
+    )
     mid = _dt(2026, 12, 17, 0, 0)
     apply_wallbox_poll(
         _poll_payload(session_kwh=12.0, session_duration="02:00:00"),
         now=mid,
     )
     energy_before = sum_measured_energy_between(start, mid)
-    assert energy_before == pytest.approx(12.0, abs=0.3)
+    assert energy_before == pytest.approx(0.4, abs=0.05)
 
     end = _dt(2026, 12, 17, 0, 8)
-    _two_idle_polls(12.0, end)
-    total = sum_measured_energy_between(start, end + timedelta(minutes=5))
-    assert total == pytest.approx(12.0, abs=0.2)
+    apply_wallbox_poll(_idle_payload(12.0), now=end)
     done = last_completed_wallbox_session()
     assert done is not None
-    assert done["energy_kwh"] == pytest.approx(12.0, abs=0.05)
+    assert done["energy_kwh"] == pytest.approx(0.4, abs=0.05)
+    assert done["ended_at"] == end.isoformat()
     assert done["source"] == "power_stop"
 
 
-def test_single_idle_poll_does_not_finalize_without_legacy_flag(sqlite_db):
-    start = _dt(2026, 12, 16, 22, 0)
+def test_single_idle_poll_finalizes_session(sqlite_db):
     stop = _dt(2026, 12, 17, 0, 0)
     apply_wallbox_poll(
         _poll_payload(session_kwh=10.0, session_duration="02:00:00"),
         now=stop,
     )
     apply_wallbox_poll(_idle_payload(10.0), now=stop + timedelta(minutes=2))
-    assert last_completed_wallbox_session() is None
+    done = last_completed_wallbox_session()
+    assert done is not None
+    assert done["ended_at"] == (stop + timedelta(minutes=2)).isoformat()
 
 
 def test_dp25_change_does_not_end_session(sqlite_db):
@@ -120,45 +124,51 @@ def test_dp25_change_does_not_end_session(sqlite_db):
         now=stop,
     )
     apply_wallbox_poll(
-        _idle_payload(
-            14.0,
-            charge_energy_once_raw=1430,
-            charge_energy_once_kwh=14.3,
-        ),
+        _poll_payload(session_kwh=14.2, session_duration="02:02:00"),
         now=stop + timedelta(minutes=2),
     )
     apply_wallbox_poll(
-        _idle_payload(14.0, charge_energy_once_raw=1430),
+        _idle_payload(
+            14.2,
+            charge_energy_once_raw=1430,
+            charge_energy_once_kwh=14.3,
+        ),
         now=stop + timedelta(minutes=4),
     )
     done = last_completed_wallbox_session()
     assert done is not None
-    assert done["energy_kwh"] == pytest.approx(14.0, abs=0.1)
+    assert done["energy_kwh"] == pytest.approx(0.2, abs=0.05)
 
 
-def test_pause_resumes_same_session(sqlite_db):
-    start = _dt(2026, 12, 10, 20, 0)
+def test_pause_ends_session_and_resume_starts_new_one(sqlite_db):
     pause = _dt(2026, 12, 10, 21, 0)
     apply_wallbox_poll(
         _poll_payload(session_kwh=8.0, session_duration="01:00:00"),
         now=pause,
     )
-    apply_wallbox_poll(_idle_payload(8.0), now=pause + timedelta(minutes=2))
-    assert last_completed_wallbox_session() is None
-    resume = pause + timedelta(minutes=5)
     apply_wallbox_poll(
-        _poll_payload(session_kwh=8.5, session_duration="01:05:00"),
+        _poll_payload(session_kwh=8.2, session_duration="01:02:00"),
+        now=pause + timedelta(minutes=2),
+    )
+    apply_wallbox_poll(_idle_payload(8.2), now=pause + timedelta(minutes=4))
+    first = last_completed_wallbox_session()
+    assert first is not None
+    assert first["energy_kwh"] == pytest.approx(0.2, abs=0.05)
+
+    resume = pause + timedelta(minutes=20)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=8.2, session_duration="01:20:00"),
         now=resume,
     )
-    end = _dt(2026, 12, 10, 22, 0)
     apply_wallbox_poll(
-        _poll_payload(session_kwh=11.0, session_duration="02:00:00"),
-        now=end,
+        _poll_payload(session_kwh=8.5, session_duration="01:22:00"),
+        now=resume + timedelta(minutes=2),
     )
-    _two_idle_polls(11.0, end + timedelta(minutes=2))
+    apply_wallbox_poll(_idle_payload(8.5), now=resume + timedelta(minutes=4))
     done = last_completed_wallbox_session()
     assert done is not None
-    assert done["energy_kwh"] == pytest.approx(11.0, abs=0.15)
+    assert done["session_start_at"] == resume.isoformat()
+    assert done["energy_kwh"] == pytest.approx(0.3, abs=0.05)
 
 
 def test_finalize_idempotent_after_restart(sqlite_db):
@@ -167,10 +177,14 @@ def test_finalize_idempotent_after_restart(sqlite_db):
     start = _dt(2026, 12, 10, 20, 0)
     end = _dt(2026, 12, 10, 21, 0)
     apply_wallbox_poll(
+        _poll_payload(session_kwh=4.8, session_duration="01:00:00"),
+        now=start,
+    )
+    apply_wallbox_poll(
         _poll_payload(session_kwh=5.0, session_duration="01:00:00"),
         now=end,
     )
-    _two_idle_polls(5.0, end.replace(minute=5))
+    apply_wallbox_poll(_idle_payload(5.0), now=end.replace(minute=5))
     raw = get_meta_value("feyree_poll_state")
     state = json.loads(raw)
     energy_once = sum_measured_energy_between(start, end)
@@ -187,31 +201,37 @@ def test_midnight_finalize_splits_days(sqlite_db):
     start = _dt(2026, 12, 11, 23, 30)
     apply_wallbox_poll(
         _poll_payload(session_kwh=2.0, session_duration="00:30:00"),
-        now=_dt(2026, 12, 12, 0, 0),
+        now=start,
     )
     apply_wallbox_poll(
         _poll_payload(session_kwh=3.5, session_duration="00:45:00"),
         now=_dt(2026, 12, 12, 0, 10),
     )
-    _two_idle_polls(3.5, _dt(2026, 12, 12, 0, 15))
+    apply_wallbox_poll(_idle_payload(3.5), now=_dt(2026, 12, 12, 0, 15))
     y = sum(get_measured_energy_q15("2026-12-11"))
     t = sum(get_measured_energy_q15("2026-12-12"))
-    assert y + t == pytest.approx(3.5, abs=0.25)
+    assert y + t == pytest.approx(1.5, abs=0.05)
 
 
 def test_energy_based_end_trims_tail(sqlite_db):
     start = _dt(2026, 12, 10, 20, 0)
     stop = _dt(2026, 12, 10, 22, 0)
     apply_wallbox_poll(
+        _poll_payload(session_kwh=13.6, session_duration="02:00:00"),
+        now=start,
+    )
+    apply_wallbox_poll(
         _poll_payload(session_kwh=14.0, session_duration="02:00:00"),
         now=stop,
     )
-    _two_idle_polls(14.0, stop + timedelta(minutes=5))
+    idle_at = stop + timedelta(minutes=5)
+    apply_wallbox_poll(_idle_payload(14.0), now=idle_at)
     done = last_completed_wallbox_session()
     assert done is not None
-    assert done["end_time_method"] in ("energy", "last_charging_poll", "idle_poll")
-    total = sum_measured_energy_between(start, stop + timedelta(hours=1))
-    assert total == pytest.approx(14.0, abs=0.25)
+    assert done["end_time_method"] == "power_stop"
+    assert done["ended_at"] == idle_at.isoformat()
+    total = sum_measured_energy_between(start, idle_at)
+    assert total == pytest.approx(0.4, abs=0.05)
 
 
 def test_no_false_end_while_charging(sqlite_db):
@@ -235,7 +255,7 @@ def test_new_session_tracked_after_finalize_even_with_long_ctime_first_poll(sqli
         _poll_payload(session_kwh=10.0, session_duration="02:00:00"),
         now=old_end,
     )
-    _two_idle_polls(10.0, old_end.replace(minute=5))
+    apply_wallbox_poll(_idle_payload(10.0), now=old_end.replace(minute=5))
     assert last_completed_wallbox_session() is not None
 
     first_poll = _dt(2026, 12, 16, 22, 30)
@@ -250,7 +270,7 @@ def test_new_session_tracked_after_finalize_even_with_long_ctime_first_poll(sqli
     state = json.loads(get_meta_value("feyree_poll_state"))
     tracked = state.get("session_start_at")
     assert tracked is not None
-    assert _parse_iso(tracked) == _dt(2026, 12, 16, 22, 0)
+    assert _parse_iso(tracked) == first_poll
 
 
 PROD_JUNK_CHARGE_LOG = {
@@ -272,11 +292,12 @@ def test_junk_log_does_not_shorten_power_stop_end(sqlite_db):
         ),
         now=end,
     )
-    _two_idle_polls(10.5, end.replace(minute=10), gap_s=120)
+    idle_at = end + timedelta(minutes=2)
+    apply_wallbox_poll(_idle_payload(10.5), now=idle_at)
     done = last_completed_wallbox_session()
     assert done is not None
-    assert done["end_time_method"] in ("energy", "last_charging_poll", "idle_poll")
-    assert "00:00:14" not in done["ended_at"]
+    assert done["end_time_method"] == "power_stop"
+    assert done["ended_at"] == idle_at.isoformat()
 
 
 def test_new_session_with_long_ctime_when_dp25_unchanged_after_finalize(sqlite_db):
@@ -287,11 +308,7 @@ def test_new_session_with_long_ctime_when_dp25_unchanged_after_finalize(sqlite_d
         _poll_payload(session_kwh=10.0, session_duration="02:00:00"),
         now=end_old,
     )
-    _two_idle_polls(
-        10.0,
-        end_old.replace(minute=10),
-        gap_s=120,
-    )
+    apply_wallbox_poll(_idle_payload(10.0), now=end_old.replace(minute=10))
     assert last_completed_wallbox_session() is not None
 
     first_new_poll = _dt(2026, 12, 16, 22, 45)
@@ -306,7 +323,7 @@ def test_new_session_with_long_ctime_when_dp25_unchanged_after_finalize(sqlite_d
     )
     state = json.loads(get_meta_value("feyree_poll_state"))
     assert state.get("session_start_at") is not None
-    assert _parse_iso(state["session_start_at"]) == _dt(2026, 12, 16, 20, 15)
+    assert _parse_iso(state["session_start_at"]) == first_new_poll
 
 
 def test_prod_open_session_legacy_awaiting_finalizes_first_idle_poll(sqlite_db):
@@ -343,7 +360,7 @@ def test_prod_open_session_legacy_awaiting_finalizes_first_idle_poll(sqlite_db):
     )
     done = last_completed_wallbox_session()
     assert done is not None
-    assert done["energy_kwh"] == pytest.approx(42.5, abs=0.15)
+    assert done["ended_at"] == deploy_poll.isoformat()
     assert done["source"] == "power_stop"
     state = json.loads(get_meta_value("feyree_poll_state"))
     assert state.get("session_start_at") is None
@@ -369,17 +386,22 @@ def test_round_session_end_never_on_or_before_start():
     assert rounded.second == 0
 
 
-def test_finalize_stores_rounded_end_and_session_total_kwh(sqlite_db):
+def test_finalize_stores_zero_power_poll_time_and_increment_sum(sqlite_db):
     start = _dt(2026, 12, 16, 22, 0)
     last_chg = datetime(2026, 12, 17, 3, 58, 29, 958539, tzinfo=WARSAW)
+    apply_wallbox_poll(
+        _poll_payload(session_kwh=42.3, session_duration="05:58:29"),
+        now=start,
+    )
     apply_wallbox_poll(
         _poll_payload(session_kwh=42.5, session_duration="05:58:29"),
         now=last_chg,
     )
-    _two_idle_polls(42.5, _dt(2026, 12, 17, 4, 0, 30))
+    idle_at = _dt(2026, 12, 17, 4, 0, 30)
+    apply_wallbox_poll(_idle_payload(42.5), now=idle_at)
     done = last_completed_wallbox_session()
     assert done is not None
     ended = _parse_iso(done["ended_at"])
-    assert ended == _dt(2026, 12, 17, 4, 0)
-    assert done["energy_kwh"] == pytest.approx(42.5, abs=0.01)
-    assert sum_measured_energy_between(start, ended) == pytest.approx(42.5, abs=0.2)
+    assert ended == idle_at
+    assert done["energy_kwh"] == pytest.approx(0.2, abs=0.02)
+    assert sum_measured_energy_between(start, ended) == pytest.approx(0.2, abs=0.02)

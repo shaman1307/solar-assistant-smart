@@ -16,6 +16,7 @@ from src.ev_measured import get_measured_energy_q15
 class _FakeDevice:
     instances: list["_FakeDevice"] = []
     fail_next = False
+    session_raw = 151
 
     def __init__(self, device_id, ip, local_key, version=3.5, **_kw):
         self.device_id = device_id
@@ -27,11 +28,13 @@ class _FakeDevice:
     def status(self):
         if _FakeDevice.fail_next:
             raise OSError("timeout")
+        raw = _FakeDevice.session_raw
+        _FakeDevice.session_raw += 2
         return {
             "dps": {
                 "101": "charing",
                 "109": 71,
-                "112": 151,
+                "112": raw,
                 "110": 266,
                 "120": "02:09:26",
             }
@@ -88,6 +91,7 @@ def test_poll_records_energy_and_refresh_flag(tmp_path, monkeypatch):
 
     _FakeDevice.instances.clear()
     _FakeDevice.fail_next = False
+    _FakeDevice.session_raw = 151
     monkeypatch.setattr(fb, "_device_factory", lambda **kw: _FakeDevice(**kw))
     monkeypatch.setattr(fb, "_scan_devices", lambda: {})
 

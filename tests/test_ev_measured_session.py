@@ -70,25 +70,26 @@ def test_gap_fallback_uses_planned_before_coverage(sqlite_db, monkeypatch):
     assert eff[10] == pytest.approx(1.5, abs=1e-6)
 
 
-def test_backfill_across_midnight(sqlite_db, monkeypatch):
-    monkeypatch.setattr("src.sqlite_store.set_meta_value", lambda *a, **k: None)
-    monkeypatch.setattr("src.sqlite_store.get_meta_value", lambda *a, **k: None)
-
-    poll_at = _dt(2026, 12, 12, 2, 16)
+def test_counter_increment_across_midnight(sqlite_db):
+    apply_wallbox_poll(
+        {
+            "is_charging": True,
+            "session_kwh": 15.7,
+            "power_kw": 6.5,
+        },
+        now=_dt(2026, 12, 11, 23, 50),
+    )
     apply_wallbox_poll(
         {
             "is_charging": True,
             "session_kwh": 16.0,
             "power_kw": 6.5,
-            "session_duration": "02:22:00",
         },
-        now=poll_at,
+        now=_dt(2026, 12, 12, 0, 10),
     )
     yday = get_measured_energy_q15("2026-12-11")
     today = get_measured_energy_q15("2026-12-12")
-    assert sum(yday[92:96]) + sum(today[0:10]) > 14.0
-    assert any(get_covered_q15("2026-12-11")[92:])
-    assert any(get_covered_q15("2026-12-12")[:10])
+    assert sum(yday[92:96]) + sum(today[0:10]) == pytest.approx(0.3, abs=0.02)
 
 
 def test_long_poll_uses_session_kwh_delta(sqlite_db):
@@ -179,8 +180,8 @@ def test_resolved_ev_energy_merges_plan_on_gaps(sqlite_db):
     assert merged[4] == pytest.approx(1.25)
 
 
-def test_production_legacy_rows_first_backfill_no_double_count(sqlite_db):
-    """Reproduce Dec 12 deploy: legacy PR #6 buckets must not receive add-on energy."""
+def test_production_legacy_rows_first_poll_does_not_backfill_counter(sqlite_db):
+    """A charging poll must not spread the absolute session counter into old buckets."""
     poll_at = _dt(2026, 12, 12, 2, 47, 53)
     save_ev_measured_q15("2026-12-12", {
         "energy_kwh_q15": [
@@ -203,10 +204,7 @@ def test_production_legacy_rows_first_backfill_no_double_count(sqlite_db):
     assert energy[9] == pytest.approx(1.509, abs=0.001)
     assert energy[10] == pytest.approx(1.774, abs=0.001)
     assert energy[11] == pytest.approx(0.177, abs=0.001)
-    yday = get_measured_energy_q15("2026-12-11")
-    filled = sum(energy[0:9]) + sum(yday) + 1.509 + 1.774 + 0.177
-    assert filled == pytest.approx(20.4, abs=0.15)
-    assert energy[0] == pytest.approx(energy[1], rel=0.05)
+    assert sum(energy[0:9]) == pytest.approx(0.0, abs=0.001)
 
     # Idempotent repeat poll must not inflate legacy buckets again.
     apply_wallbox_poll(
