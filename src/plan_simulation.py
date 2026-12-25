@@ -185,16 +185,36 @@ def _apply_visible_plan_soc(result: dict[str, Any]) -> None:
     result["plan_soc_from_plan_rows"] = True
 
 
+def _merge_plan_soc_q15_from_hour(
+    base: list[float | None],
+    overlay: list[float | None],
+    *,
+    from_hour: int,
+) -> list[float | None]:
+    """Replace q15 SOC from *from_hour* onward when *overlay* has values."""
+    out = list(base)
+    start_h = max(0, min(23, int(from_hour)))
+    for h in range(start_h, 24):
+        for q in range(4):
+            idx = h * 4 + q
+            v = overlay[idx]
+            if v is not None:
+                out[idx] = v
+    return out
+
+
 def compose_plan_soc_q15(
     existing: dict[str, Any] | None,
     fresh: dict[str, Any] | None,
     *,
     refresh: bool = False,
 ) -> dict[str, list[float | None]]:
-    """Solid chart SOC: freeze today's plan-row curve; keep tomorrow fresh.
+    """Solid chart SOC: freeze today's morning curve; keep rolling plan hours fresh.
 
     Today stays frozen while *plan_soc_day_locked* for the same calendar day
     (unless *refresh*, or the stored curve is not yet the plan-row curve).
+    Hours at and after *plan_from_hour* on the fresh payload still follow the
+  EA plan rows on each refresh so the Forecast solid line matches Bat Charge.
     Tomorrow is the day run for hours the horizon does not cover, with plan
     rows written over the hours they schedule.
     """
@@ -226,7 +246,14 @@ def compose_plan_soc_q15(
         and any(v is not None for v in old_today)
     )
 
-    today = old_today if locked else new_today
+    if locked:
+        pfh = int((fresh or {}).get("plan_from_hour") or 0)
+        if row_curve and pfh > 0:
+            today = _merge_plan_soc_q15_from_hour(old_today, new_today, from_hour=pfh)
+        else:
+            today = old_today
+    else:
+        today = new_today
     new_tom = _normalize_soc_q15(new_bundle.get("tomorrow"))
     old_tom = _normalize_soc_q15(old_bundle.get("tomorrow"))
     tomorrow = new_tom if any(v is not None for v in new_tom) else old_tom

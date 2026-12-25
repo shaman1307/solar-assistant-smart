@@ -100,6 +100,40 @@ def test_normalize_plan_soc_q15_empty():
     assert out["tomorrow"] == [None] * 96
 
 
+def test_compose_plan_soc_merges_rolling_hours_when_locked():
+    """Evening plan hours must track EA rows while earlier hours stay frozen."""
+    from src.plan_simulation import compose_plan_soc_q15
+
+    existing = {
+        "today_date": "2026-12-20",
+        "plan_from_hour": 10,
+        "plan_soc_day_locked": True,
+        "plan_soc_from_plan_rows": True,
+        "plan_soc_q15": {
+            "today": [40.0 + (i // 4) * 5.0 for i in range(96)],
+            "tomorrow": [20.0] * 96,
+        },
+    }
+    fresh = {
+        "today_date": "2026-12-20",
+        "plan_from_hour": 22,
+        "plan_soc_from_plan_rows": True,
+        "plan_soc_q15": {
+            "today": [10.0] * 96,
+            "tomorrow": [30.0] * 96,
+        },
+    }
+    fresh["plan_soc_q15"]["today"][22 * 4] = 55.0
+    fresh["plan_soc_q15"]["today"][22 * 4 + 3] = 62.0
+    fresh["plan_soc_q15"]["today"][23 * 4 + 3] = 68.0
+    out = compose_plan_soc_q15(existing, fresh)
+    assert out["today"][10 * 4] == 40.0 + 10 * 5.0
+    assert out["today"][21 * 4 + 3] == 40.0 + 21 * 5.0
+    assert out["today"][22 * 4] == 55.0
+    assert out["today"][23 * 4 + 3] == 68.0
+    assert out["tomorrow"][0] == 30.0
+
+
 def test_compose_plan_soc_freezes_entire_locked_day():
     from src.plan_simulation import compose_plan_soc_q15
 
