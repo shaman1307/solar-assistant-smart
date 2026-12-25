@@ -125,32 +125,45 @@ def test_long_poll_uses_session_kwh_delta(sqlite_db):
     assert energy[0] == pytest.approx(10.5, abs=0.08)
 
 
-def test_session_reset_starts_fresh_counter(sqlite_db, monkeypatch):
-    calls = {"n": 0}
+def test_dp112_glitch_does_not_clear_session_energy(sqlite_db):
+    import json
 
-    def _set_meta(key, val):
-        calls["n"] += 1
+    from src.sqlite_store import set_meta_value
 
-    monkeypatch.setattr("src.sqlite_store.set_meta_value", _set_meta)
-    monkeypatch.setattr(
-        "src.sqlite_store.get_meta_value",
-        lambda key: (
-            '{"last_poll_at":"2026-12-12T10:00:00+01:00","last_session_kwh":20.0,"session_epoch":3}'
-            if key == "feyree_poll_state"
-            else None
-        ),
+    t0 = _dt(2026, 12, 12, 10, 0)
+    save_ev_measured_q15("2026-12-12", {
+        "energy_kwh_q15": [0.0] * 40 + [5.0] + [0.0] * 55,
+        "power_kw_q15": [0.0] * 96,
+        "covered_q15": [False] * 40 + [True] + [False] * 55,
+    })
+    set_meta_value(
+        "feyree_poll_state",
+        json.dumps({
+            "last_poll_at": t0.isoformat(),
+            "last_session_kwh": 20.0,
+            "session_epoch": 1,
+            "session_start_at": t0.isoformat(),
+            "last_seen_dp25_raw": 2899,
+            "last_seen_log_signature": "junk",
+        }),
     )
-
     apply_wallbox_poll(
         {
             "is_charging": True,
-            "session_kwh": 0.5,
+            "session_kwh": 0.4,
             "power_kw": 7.0,
-            "session_duration": "00:03:00",
+            "session_duration": "02:30:00",
+            "charge_energy_once_raw": 2899,
+            "charge_log": {
+                "start_time_raw": "00-01-01 01:00:15",
+                "energy_raw": "  0.0kWh",
+                "serial": "U01",
+            },
         },
         now=_dt(2026, 12, 12, 10, 5),
     )
-    assert get_measured_energy_q15("2026-12-12")[40] == pytest.approx(0.5, abs=0.08)
+    energy = get_measured_energy_q15("2026-12-12")
+    assert energy[40] == pytest.approx(5.0, abs=0.01)
 
 
 def test_resolved_ev_energy_merges_plan_on_gaps(sqlite_db):
@@ -343,7 +356,11 @@ def test_production_dec12_timeline_no_dip_and_session_sum(sqlite_db):
         final_sk, abs=0.25,
     )
     resolved = resolved_ev_energy_q15(
-        "2026-12-12", [0.0] * 96, now=final_t, live_power_kw=rate_kw,
+        "2026-12-12",
+        [0.0] * 96,
+        now=final_t,
+        live_power_kw=rate_kw,
+        extrapolate_in_progress=True,
     )
     assert resolved[13] == pytest.approx(1.75, abs=0.15)
 

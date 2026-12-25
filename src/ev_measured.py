@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .influxdb import WARSAW, now_warsaw
+from .wallbox_charging_log import enrich_parsed_wallbox, log_dp_changes
 from .sqlite_store import (
     get_meta_value,
     load_ev_measured_q15,
@@ -25,7 +26,6 @@ HISTORY_RETENTION_DAYS = 35
 Q15_MINUTES = 15
 _LEGACY_ENERGY_EPS = 1e-6
 _POLL_STATE_META_KEY = "feyree_poll_state"
-_SESSION_DROP_KWH = 0.3
 
 CHARGING_DP_STATES = frozenset({"charing"})
 
@@ -122,6 +122,17 @@ def is_slot_effectively_covered(date_str: str, slot: int) -> bool:
     return bool(payload["covered_q15"][slot])
 
 
+def _slot_has_recorded_energy(date_str: str, slot: int) -> bool:
+    payload = _load_day_payload(date_str)
+    return payload["energy_kwh_q15"][slot] > _LEGACY_ENERGY_EPS
+
+
+def _slot_blocks_backfill(date_str: str, slot: int) -> bool:
+    """Covered with measured energy — do not backfill on top (legacy tail flags are not enough)."""
+    payload = _load_day_payload(date_str)
+    return bool(payload["covered_q15"][slot]) and payload["energy_kwh_q15"][slot] > _LEGACY_ENERGY_EPS
+
+
 def parse_ctime_duration(value: Any) -> timedelta | None:
     if value is None:
         return None
@@ -163,7 +174,7 @@ def _uncovered_segments(t_start: datetime, t_end: datetime) -> list[tuple[dateti
         if overlap_end > overlap_start:
             date_str = overlap_start.strftime("%Y-%m-%d")
             slot = q15_index_from_datetime(overlap_start)
-            if not is_slot_effectively_covered(date_str, slot):
+            if not _slot_blocks_backfill(date_str, slot):
                 segments.append((overlap_start, overlap_end))
         cursor = overlap_end if overlap_end > cursor else slot_end
     return segments
@@ -272,7 +283,7 @@ def distribute_energy_on_uncovered(
             kwh = seg_kwh * frac
             date_str = overlap_start.strftime("%Y-%m-%d")
             slot = q15_index_from_datetime(overlap_start)
-            if is_slot_effectively_covered(date_str, slot):
+            if _slot_blocks_backfill(date_str, slot):
                 cur = nxt
                 continue
             payload = day_cache.get(date_str)
@@ -293,6 +304,180 @@ def distribute_energy_on_uncovered(
 
     for date_str, payload in day_cache.items():
         _save_day_payload(date_str, payload)
+    return changed
+
+
+def _trim_measured_after_session_end(
+    session_start: datetime,
+    session_end: datetime,
+    *,
+    through: datetime,
+) -> bool:
+    """Zero EV q15 energy strictly after *session_end* up to *through* (session tail correction)."""
+    if through <= session_end:
+        return False
+    day_cache: dict[str, dict[str, Any]] = {}
+    changed = False
+    cursor = _floor_q15(session_end)
+    if cursor < session_end:
+        cursor += timedelta(minutes=Q15_MINUTES)
+    while cursor <= through:
+        slot_start, slot_end = _slot_bounds(cursor)
+        if slot_start < session_end:
+            cursor += timedelta(minutes=Q15_MINUTES)
+            continue
+        date_str = cursor.strftime("%Y-%m-%d")
+        slot = q15_index_from_datetime(cursor)
+        if not _reconcile_slot_allowed(date_str, slot, session_start):
+            cursor += timedelta(minutes=Q15_MINUTES)
+            continue
+        payload = day_cache.get(date_str)
+        if payload is None:
+            payload = _load_day_payload(date_str)
+            day_cache[date_str] = payload
+        if payload["energy_kwh_q15"][slot] != 0.0:
+            payload["energy_kwh_q15"][slot] = 0.0
+            payload["power_kw_q15"][slot] = 0.0
+            changed = True
+        cursor += timedelta(minutes=Q15_MINUTES)
+    for date_str, payload in day_cache.items():
+        _save_day_payload(date_str, payload)
+    return changed
+
+
+def session_end_from_slot_energy(
+    session_start: datetime,
+    target_kwh: float,
+    *,
+    max_end: datetime | None = None,
+) -> datetime | None:
+    """Walk measured q15 slots forward until cumulative energy reaches *target_kwh*."""
+    if target_kwh <= 0:
+        return None
+    max_end = max_end or (session_start + timedelta(hours=36))
+    cumulative = 0.0
+    for _date, _slot, overlap_start, overlap_end in _iter_slots_touching_range(
+        session_start, max_end,
+    ):
+        overlap_s = (overlap_end - overlap_start).total_seconds()
+        if overlap_s <= 0:
+            continue
+        payload = _load_day_payload(_date)
+        slot_e = payload["energy_kwh_q15"][_slot]
+        slot_p = payload["power_kw_q15"][_slot]
+        slot_start, slot_end = _slot_bounds(overlap_start)
+        slot_total_s = (slot_end - slot_start).total_seconds()
+        if slot_e > _LEGACY_ENERGY_EPS and slot_total_s > 0:
+            portion = slot_e * (overlap_s / slot_total_s)
+        elif slot_p > 0:
+            portion = slot_p * (overlap_s / 3600.0)
+        else:
+            portion = 0.0
+        if portion > 0 and cumulative + portion >= target_kwh - 1e-5:
+            frac = min(1.0, (target_kwh - cumulative) / portion)
+            return overlap_start + timedelta(seconds=overlap_s * frac)
+        cumulative += portion
+    return None
+
+
+_POWER_STOP_IDLE_POLLS = 2
+_SESSION_END_ROUND_SECONDS = 300  # 5 minutes
+
+
+def round_session_end_time(
+    session_start: datetime,
+    session_end: datetime,
+) -> datetime:
+    """Round session end to the nearest 5-minute wall-clock time (never <= start)."""
+    tz = session_end.tzinfo or session_start.tzinfo or WARSAW
+    if session_end.tzinfo is None:
+        session_end = session_end.replace(tzinfo=tz)
+    if session_start.tzinfo is None:
+        session_start = session_start.replace(tzinfo=tz)
+
+    step = _SESSION_END_ROUND_SECONDS
+    rounded_ts = round(session_end.timestamp() / step) * step
+    rounded = datetime.fromtimestamp(rounded_ts, tz=tz)
+    if rounded <= session_start:
+        start_ts = session_start.timestamp()
+        ceiled_ts = (int(start_ts) // step + 1) * step
+        rounded = datetime.fromtimestamp(ceiled_ts, tz=tz)
+    return rounded
+
+
+def resolve_session_end_on_power_stop(
+    session_start: datetime,
+    target_kwh: float,
+    *,
+    observed_at: datetime,
+    last_charging_at: datetime | None = None,
+    first_idle_at: datetime | None = None,
+) -> tuple[datetime, str]:
+    """Estimate session end when charging power drops to zero."""
+    max_end = first_idle_at or observed_at
+    if last_charging_at is not None:
+        max_end = max(max_end, last_charging_at)
+    end_energy = session_end_from_slot_energy(
+        session_start,
+        target_kwh,
+        max_end=max_end + timedelta(minutes=5),
+    )
+    if end_energy is not None:
+        return end_energy, "energy"
+    if last_charging_at is not None and last_charging_at > session_start:
+        return last_charging_at, "last_charging_poll"
+    return (first_idle_at or observed_at), "idle_poll"
+
+
+def finalize_session_to_target(
+    session_start: datetime,
+    session_end: datetime,
+    target_kwh: float,
+    *,
+    power_kw: float | None = None,
+    trim_through: datetime | None = None,
+) -> bool:
+    """Adjust q15 buckets in [session_start, session_end) to sum *target_kwh* (never clear)."""
+    if target_kwh <= 0 or session_end <= session_start:
+        return False
+    stored = sum_measured_energy_between(session_start, session_end)
+    changed = False
+    if stored <= 1e-6:
+        changed = distribute_energy_uniform_interval(
+            session_start, session_end, target_kwh, power_kw=power_kw,
+        )
+    elif abs(stored - target_kwh) <= 0.02:
+        changed = mark_covered_range(session_start, session_end)
+    elif stored > target_kwh + 0.02:
+        scale = target_kwh / stored
+        day_cache: dict[str, dict[str, Any]] = {}
+        for date_str, slot, _, _ in _iter_slots_touching_range(session_start, session_end):
+            if not _reconcile_slot_allowed(date_str, slot, session_start):
+                continue
+            payload = day_cache.get(date_str)
+            if payload is None:
+                payload = _load_day_payload(date_str)
+                day_cache[date_str] = payload
+            old = payload["energy_kwh_q15"][slot]
+            if old <= _LEGACY_ENERGY_EPS:
+                continue
+            payload["energy_kwh_q15"][slot] = round(old * scale, 6)
+            payload["covered_q15"][slot] = True
+            changed = True
+        for date_str, payload in day_cache.items():
+            _save_day_payload(date_str, payload)
+    else:
+        missing = target_kwh - stored
+        changed = _reconcile_session_energy(
+            session_start, session_end, target_kwh,
+            power_kw=power_kw,
+        ) or distribute_energy_on_uncovered(
+            session_start, session_end, missing, power_kw=power_kw,
+        )
+    if trim_through is not None:
+        changed |= _trim_measured_after_session_end(
+            session_start, session_end, through=trim_through,
+        )
     return changed
 
 
@@ -390,14 +575,14 @@ def _load_poll_state() -> dict[str, Any]:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return _empty_poll_state()
-    return {
-        "last_poll_at": data.get("last_poll_at"),
-        "last_session_kwh": data.get("last_session_kwh"),
-        "session_epoch": int(data.get("session_epoch") or 0),
-        "backfill_epoch": data.get("backfill_epoch"),
-        "backfill_session_start": data.get("backfill_session_start"),
-        "backfill_completed_through": data.get("backfill_completed_through"),
-    }
+    out = _empty_poll_state()
+    out.update({
+        k: data.get(k)
+        for k in out
+        if k in data
+    })
+    out["session_epoch"] = int(data.get("session_epoch") or 0)
+    return out
 
 
 def _empty_poll_state() -> dict[str, Any]:
@@ -405,10 +590,29 @@ def _empty_poll_state() -> dict[str, Any]:
         "last_poll_at": None,
         "last_session_kwh": None,
         "session_epoch": 0,
+        "session_start_at": None,
         "backfill_epoch": None,
         "backfill_session_start": None,
         "backfill_completed_through": None,
+        "last_seen_dp25_raw": None,
+        "last_finalized_signature": None,
+        "last_completed_session": None,
+        "last_logged_dps": {},
+        "last_charging_poll_at": None,
+        "consecutive_idle_polls": 0,
+        "power_stop_target_kwh": None,
+        "first_idle_poll_at": None,
+        # legacy keys ignored after power-stop finalize (migration uses awaiting_* once)
+        "awaiting_completed_record_since": None,
     }
+
+
+def last_completed_wallbox_session() -> dict[str, Any] | None:
+    with _lock:
+        raw = _load_poll_state().get("last_completed_session")
+    if not isinstance(raw, dict):
+        return None
+    return dict(raw)
 
 
 def _save_poll_state(state: dict[str, Any]) -> None:
@@ -550,6 +754,7 @@ def resolved_ev_energy_q15(
     *,
     now: datetime | None = None,
     live_power_kw: float | None = None,
+    extrapolate_in_progress: bool = False,
 ) -> list[float]:
     now = now or now_warsaw()
     if now.tzinfo is None:
@@ -561,10 +766,11 @@ def resolved_ev_energy_q15(
     current_slot = current_q15_index(now)
     slot_start, slot_end = _slot_bounds(now)
     for i in range(Q15_PER_DAY):
-        if covered[i]:
+        if covered[i] or measured[i] > _LEGACY_ENERGY_EPS:
             val = measured[i]
             if (
-                date_str == today_str
+                extrapolate_in_progress
+                and date_str == today_str
                 and i == current_slot
                 and now < slot_end - timedelta(seconds=1)
             ):
@@ -586,68 +792,252 @@ def measured_day_has_coverage(date_str: str) -> bool:
     return any(get_covered_q15(date_str))
 
 
+def _maybe_begin_new_session(
+    state: dict[str, Any],
+    *,
+    is_charging: bool,
+    session_start: datetime | None,
+    duration: timedelta | None,
+    now: datetime,
+) -> None:
+    if not is_charging:
+        return
+    if session_start is None:
+        session_start = now
+    stored = _parse_iso(state.get("session_start_at"))
+    if stored is None:
+        completed = state.get("last_completed_session")
+        prev_end = (
+            _parse_iso(completed.get("ended_at"))
+            if isinstance(completed, dict)
+            else None
+        )
+        if (
+            prev_end is not None
+            and session_start < prev_end - timedelta(minutes=5)
+        ):
+            log.warning(
+                "Feyree Ctime start %s before last finalized end %s; not tracking session",
+                session_start.isoformat(),
+                prev_end.isoformat(),
+            )
+            return
+        state["session_start_at"] = session_start.isoformat()
+        state["backfill_epoch"] = None
+        state["backfill_session_start"] = None
+        state["backfill_completed_through"] = None
+        _clear_power_stop_pending(state)
+        return
+    drift_s = (session_start - stored).total_seconds()
+    if drift_s > 600:
+        log.warning(
+            "Feyree Ctime suggests new session start without finalize; "
+            "keeping tracked start %s (Ctime start %s)",
+            stored.isoformat(),
+            session_start.isoformat(),
+        )
+    elif drift_s < -60:
+        log.warning(
+            "Feyree Ctime regressed without finalize; keeping start %s",
+            stored.isoformat(),
+        )
+
+
+def _clear_power_stop_pending(state: dict[str, Any]) -> None:
+    state["consecutive_idle_polls"] = 0
+    state["power_stop_target_kwh"] = None
+    state["first_idle_poll_at"] = None
+    state["awaiting_completed_record_since"] = None
+
+
+def _idle_polls_required_to_finalize(state: dict[str, Any]) -> int:
+    if state.get("awaiting_completed_record_since"):
+        return 1
+    return _POWER_STOP_IDLE_POLLS
+
+
+def _finalize_wallbox_session(
+    state: dict[str, Any],
+    *,
+    now: datetime,
+    target_kwh: float,
+    source: str,
+    signature: str,
+    power_kw: float | None,
+    first_idle_at: datetime | None,
+) -> bool:
+    session_start = _parse_iso(state.get("session_start_at"))
+    if session_start is None or target_kwh <= 0.01:
+        return False
+    if state.get("last_finalized_signature") == signature:
+        return False
+    session_end, end_method = resolve_session_end_on_power_stop(
+        session_start,
+        target_kwh,
+        observed_at=now,
+        last_charging_at=_parse_iso(state.get("last_charging_poll_at")),
+        first_idle_at=first_idle_at,
+    )
+    if session_end <= session_start:
+        session_end = now
+        end_method = "energy"
+    session_end = round_session_end_time(session_start, session_end)
+    changed = finalize_session_to_target(
+        session_start,
+        session_end,
+        target_kwh,
+        power_kw=power_kw,
+        trim_through=now,
+    )
+    log.info(
+        "Feyree session finalized: end=%s method=%s energy=%.3f kWh source=%s",
+        session_end.isoformat(),
+        end_method,
+        target_kwh,
+        source,
+    )
+    completed = {
+        "ended_at": session_end.isoformat(),
+        "end_time_method": end_method,
+        "energy_kwh": round(target_kwh, 4),
+        "source": source,
+        "session_start_at": session_start.isoformat(),
+    }
+    state["last_completed_session"] = completed
+    state["last_finalized_signature"] = signature
+    state["session_start_at"] = None
+    _clear_power_stop_pending(state)
+    state["backfill_epoch"] = None
+    state["backfill_session_start"] = None
+    state["backfill_completed_through"] = None
+    state["session_epoch"] = int(state.get("session_epoch") or 0) + 1
+    return changed
+
+
+def _maybe_finalize_on_power_stop(
+    state: dict[str, Any],
+    *,
+    now: datetime,
+    is_charging: bool,
+    session_kwh: float,
+    last_sess_f: float | None,
+    power_kw: float | None,
+) -> bool:
+    if is_charging:
+        if int(state.get("consecutive_idle_polls") or 0) > 0:
+            _clear_power_stop_pending(state)
+        return False
+
+    session_start = _parse_iso(state.get("session_start_at"))
+    if session_start is None:
+        return False
+
+    last_charging = _parse_iso(state.get("last_charging_poll_at"))
+    if last_charging is None and not state.get("awaiting_completed_record_since"):
+        return False
+
+    idle_polls = int(state.get("consecutive_idle_polls") or 0) + 1
+    state["consecutive_idle_polls"] = idle_polls
+
+    if state.get("power_stop_target_kwh") is None:
+        stop_kwh = session_kwh
+        if last_sess_f is not None and last_sess_f > stop_kwh:
+            stop_kwh = last_sess_f
+        state["power_stop_target_kwh"] = round(stop_kwh, 4)
+        state["first_idle_poll_at"] = now.isoformat()
+
+    required = _idle_polls_required_to_finalize(state)
+    if idle_polls < required:
+        return False
+
+    target_kwh = float(state.get("power_stop_target_kwh") or 0.0)
+    if target_kwh <= 0.01:
+        return False
+
+    signature = (
+        f"power_stop:{session_start.isoformat()}:{round(target_kwh, 2)}"
+    )
+    first_idle = _parse_iso(state.get("first_idle_poll_at")) or now
+    return _finalize_wallbox_session(
+        state,
+        now=now,
+        target_kwh=target_kwh,
+        source="power_stop",
+        signature=signature,
+        power_kw=power_kw,
+        first_idle_at=first_idle,
+    )
+
+
+def _seed_wallbox_dp25_baseline(state: dict[str, Any], parsed: dict[str, Any]) -> None:
+    if state.get("last_seen_dp25_raw") is None:
+        raw25 = parsed.get("charge_energy_once_raw")
+        if raw25 is not None:
+            state["last_seen_dp25_raw"] = int(raw25)
+
+
 def apply_wallbox_poll(
     parsed: dict[str, Any],
     now: datetime | None = None,
     *,
     gap_seconds: float = 180.0,
 ) -> bool:
-    del gap_seconds  # dp112 deltas use last successful poll only; gap length does not matter.
+    del gap_seconds
     now = now or now_warsaw()
     if now.tzinfo is None:
         now = now.replace(tzinfo=WARSAW)
 
+    parsed = enrich_parsed_wallbox(parsed)
     is_charging = bool(parsed.get("is_charging"))
     session_kwh = float(parsed.get("session_kwh") or 0.0)
     power_kw = float(parsed.get("power_kw") or 0.0)
     duration = parse_ctime_duration(parsed.get("session_duration"))
+    session_start = (now - duration) if is_charging and duration is not None else None
 
     with _lock:
         state = _load_poll_state()
+        log_dp_changes(state, parsed)
+        _seed_wallbox_dp25_baseline(state, parsed)
+
         last_at = _parse_iso(state.get("last_poll_at"))
         last_sess = state.get("last_session_kwh")
         last_sess_f = float(last_sess) if last_sess is not None else None
         session_epoch = int(state.get("session_epoch") or 0)
-
-        session_reset = (
-            last_sess_f is not None and session_kwh < last_sess_f - _SESSION_DROP_KWH
-        )
-
         changed = False
 
-        if session_reset:
-            session_epoch += 1
-            state["session_epoch"] = session_epoch
-            state["backfill_epoch"] = None
-            state["backfill_session_start"] = None
-            state["backfill_completed_through"] = None
-            state["session_start_at"] = None
-            last_at = None
-            last_sess_f = None
-
-        session_start: datetime | None = None
-        if is_charging and duration is not None:
-            session_start = now - duration
-            if state.get("session_start_at") is None:
-                state["session_start_at"] = session_start.isoformat()
-
-        has_prior_poll = (
-            last_at is not None and last_sess_f is not None and not session_reset
+        _maybe_begin_new_session(
+            state,
+            is_charging=is_charging,
+            session_start=session_start,
+            duration=duration,
+            now=now,
         )
+
+        if parsed.get("charge_energy_once_raw") is not None:
+            state["last_seen_dp25_raw"] = int(parsed["charge_energy_once_raw"])
+        session_epoch = int(state.get("session_epoch") or session_epoch)
+        tracked_start = _parse_iso(state.get("session_start_at")) or session_start
+
+        has_prior_poll = last_at is not None and last_sess_f is not None
 
         if is_charging and has_prior_poll:
             delta = session_kwh - last_sess_f
             if delta > 0.0005:
-                # Poll-to-poll: always spread across [last_at, now], even partly covered slots.
                 changed |= distribute_energy_uniform_interval(
                     last_at, now, delta, power_kw=power_kw or None,
                 )
             else:
+                if delta < -0.05:
+                    log.info(
+                        "Feyree dp112 decreased (%.3f -> %.3f kWh); not ending session",
+                        last_sess_f,
+                        session_kwh,
+                    )
                 changed |= mark_covered_range(last_at, now)
-        elif is_charging and session_start is not None and session_kwh > 0.01:
+        elif is_charging and tracked_start is not None and session_kwh > 0.01:
             changed |= _run_session_backfill(
                 state,
-                session_start=session_start,
+                session_start=tracked_start,
                 now=now,
                 session_kwh=session_kwh,
                 power_kw=power_kw or None,
@@ -656,10 +1046,30 @@ def apply_wallbox_poll(
         elif last_at is not None:
             changed |= mark_covered_range(last_at, now)
 
-        if is_charging and session_start is not None and session_kwh > 0.01:
-            changed |= _reconcile_session_energy(
-                session_start, now, session_kwh, power_kw=power_kw or None,
-            )
+        if (
+            is_charging
+            and tracked_start is not None
+            and session_kwh > 0.01
+            and state.get("session_start_at")
+        ):
+            stored_sess = sum_measured_energy_between(tracked_start, now)
+            if session_kwh > stored_sess + 0.01:
+                changed |= _reconcile_session_energy(
+                    tracked_start, now, session_kwh, power_kw=power_kw or None,
+                )
+
+        changed |= _maybe_finalize_on_power_stop(
+            state,
+            now=now,
+            is_charging=is_charging,
+            session_kwh=session_kwh,
+            last_sess_f=last_sess_f,
+            power_kw=power_kw or None,
+        )
+        session_epoch = int(state.get("session_epoch") or session_epoch)
+
+        if is_charging:
+            state["last_charging_poll_at"] = now.isoformat()
 
         state["last_poll_at"] = now.isoformat()
         state["last_session_kwh"] = round(session_kwh, 4)

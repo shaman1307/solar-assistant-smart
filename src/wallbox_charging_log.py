@@ -1,0 +1,95 @@
+"""Read-only Feyree LAN helpers: dp25 scaling and optional DP change logging."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+DP25_SCALE = 100.0
+
+_WATCH_DP_KEYS = (
+    "25", "101", "112", "120", "121", "127", "128", "129", "130", "131",
+)
+
+
+def scaled_dp25(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    try:
+        return round(float(raw) / DP25_SCALE, 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def charge_log_from_dps(dps: dict[str, Any]) -> dict[str, Any]:
+    """Normalize charging-log fields from raw status DPS (read-only, for logging/API)."""
+    return {
+        "start_time_raw": dps.get("127") or dps.get("StartTime"),
+        "user_id": str(dps.get("128") or dps.get("UserID") or "").strip(),
+        "charging_time": dps.get("129") or dps.get("ChargingTime"),
+        "energy_raw": dps.get("130") or dps.get("Energy"),
+        "serial": str(dps.get("131") or dps.get("SerialNo") or "").strip(),
+        "page": dps.get("121"),
+    }
+
+
+def enrich_parsed_wallbox(parsed: dict[str, Any]) -> dict[str, Any]:
+    out = dict(parsed)
+    raw = parsed.get("raw_dps") or {}
+    if parsed.get("charge_energy_once_raw") is not None:
+        return out
+    dp25 = raw.get("25") if raw else parsed.get("charge_energy_once_raw")
+    once_kwh = scaled_dp25(dp25)
+    log_rec = dict(parsed["charge_log"]) if parsed.get("charge_log") else (
+        charge_log_from_dps(raw) if raw else {}
+    )
+    if dp25 is not None:
+        out["charge_energy_once_raw"] = int(float(dp25))
+    if once_kwh is not None:
+        out["charge_energy_once_kwh"] = once_kwh
+    out["charge_log"] = log_rec
+    out.setdefault("charge_log_page", log_rec.get("page"))
+    return out
+
+
+def watch_values_from_parsed(parsed: dict[str, Any]) -> dict[str, Any]:
+    raw = parsed.get("raw_dps") or {}
+    out: dict[str, Any] = {}
+    for key in _WATCH_DP_KEYS:
+        val = raw.get(key)
+        if val is None and key == "25":
+            val = parsed.get("charge_energy_once_raw")
+        if val is None and key == "101":
+            val = parsed.get("device_state")
+        if val is None and key == "112":
+            sk = parsed.get("session_kwh")
+            val = round(sk * 10) if sk is not None else None
+        if val is None and key == "120":
+            val = parsed.get("session_duration")
+        if val is None and key == "121":
+            val = parsed.get("charge_log_page")
+        log_rec = parsed.get("charge_log") or {}
+        mapping = {
+            "127": "start_time_raw",
+            "128": "user_id",
+            "129": "charging_time",
+            "130": "energy_raw",
+            "131": "serial",
+        }
+        if key in mapping and val is None:
+            val = log_rec.get(mapping[key])
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def log_dp_changes(state: dict[str, Any], parsed: dict[str, Any]) -> None:
+    current = watch_values_from_parsed(parsed)
+    prev = state.get("last_logged_dps") or {}
+    for key, val in current.items():
+        if prev.get(key) != val:
+            log.info("Feyree wallbox DP %s changed to %r", key, val)
+    if current:
+        state["last_logged_dps"] = current
