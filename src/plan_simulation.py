@@ -214,7 +214,7 @@ def compose_plan_soc_q15(
     Today stays frozen while *plan_soc_day_locked* for the same calendar day
     (unless *refresh*, or the stored curve is not yet the plan-row curve).
     Hours at and after *plan_from_hour* on the fresh payload still follow the
-  EA plan rows on each refresh so the Forecast solid line matches Bat Charge.
+    EA plan rows on each refresh so the Forecast solid line matches Bat Charge.
     Tomorrow is the day run for hours the horizon does not cover, with plan
     rows written over the hours they schedule.
     """
