@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from src.plan_hourly_actuals import last_available_soc_pct, resolve_day_start_soc_kwh
-from src.simulation import ea_today_end_soc_pct, rebuild_tomorrow_plan_soc_from_ea_end
+from src.simulation import ea_today_end_soc_pct
 
 
 def test_day_start_prefers_yesterday_h23():
@@ -98,50 +98,6 @@ def test_last_available_soc_pct_walks_back():
         {"soc": [None] * 24},
         {"soc": [None, 12.0, None]},
     ) == 12.0
-
-
-def test_rebuild_tomorrow_seeds_from_ea_end():
-    """Tomorrow chart starts from EA end-of-today (~26%), not solid plan end."""
-    today = [None] * 95 + [30.1]
-    tomorrow_wrong = [39.8] + [None] * 95
-    cfg = {
-        "battery": {
-            "capacity_kwh": 48.0,
-            "max_charge_power_kw": 5.0,
-            "max_discharge_power_kw": 8.0,
-            "min_soc_pct": 16.0,
-        },
-        "inverter": {"ac_capacity_kw": 8.0},
-        "grid": {
-            "g12": {
-                "peak_price_pln_kwh": 1.0,
-                "offpeak_price_pln_kwh": 0.5,
-                "peak_energy_only_pln_kwh": 0.8,
-                "offpeak_energy_only_pln_kwh": 0.4,
-                "peak_hours": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
-            }
-        },
-        "simulation": {},
-    }
-    forecast = {
-        "tomorrow": {
-            "pv": [0.0] * 6 + [1.0] * 12 + [0.0] * 6,
-            "load": [0.5] * 24,
-        }
-    }
-    out = rebuild_tomorrow_plan_soc_from_ea_end(
-        {"today": today, "tomorrow": tomorrow_wrong},
-        forecast=forecast,
-        cfg=cfg,
-        today_date="2026-07-24",
-        ea_end_soc_pct=26.1,
-    )
-    assert out["today"][-1] == 30.1
-    assert out["tomorrow"][0] is not None
-    # Seeded at 26.1%; first q15 is end-of-slot so it may drop slightly with load.
-    assert abs(float(out["tomorrow"][0]) - 39.8) > 2.0
-    assert abs(float(out["tomorrow"][0]) - 30.1) > 2.0
-    assert 16.0 <= float(out["tomorrow"][0]) <= 27.0
 
 
 def test_ea_today_end_soc_pct_prefers_latest_today_hour():

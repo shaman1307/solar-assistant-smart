@@ -2,7 +2,7 @@
 
 ``build_energy_arbitrage_plan`` in simulation.py loads inputs and returns the
 JSON payload; this module runs the committed-hour optimizer, builds hour rows,
-and produces the as-if-midnight SOC chart.
+and copies EA row SOC onto the Forecast chart.
 """
 
 from __future__ import annotations
@@ -23,8 +23,12 @@ from .plan_q15 import (
     run_rolling_smart_q15_plan,
     run_today_smart_q15_plan,
 )
-from .plan_timer_override import apply_plan_timer_overrides_if_any
-from .timer_plan import parse_timer_schedule_segments, sa_discharge_timer_for_hour
+from .simulation_config import hours_until_end_of_tomorrow
+from .timer_plan import (
+    derive_timer_schedule_q15,
+    parse_timer_schedule_segments,
+    sa_discharge_timer_for_hour,
+)
 
 Q15_PER_HOUR = 4
 
@@ -86,9 +90,17 @@ def run_horizon_smart_plans(
     epsilon: float,
     skip_export_hours: set[int] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Run the 15-min optimizer for today/tomorrow given the committed current hour."""
+    """Run the 15-min optimizer for today/tomorrow given the committed current hour.
+
+    Controls cover through the end of tomorrow so offpeak charge sits before
+    the next morning peak. Displayed EA rows stay on *hour_steps* (24h).
+    """
     smart_today: dict[str, Any] | None = None
     smart_tomorrow: dict[str, Any] | None = None
+    display_hours = max(1, int(hour_steps))
+    opt_hours = max(display_hours, hours_until_end_of_tomorrow(int(plan_from_hour)))
+    hours_today_from_plan = max(0, 24 - int(plan_from_hour))
+    need_tomorrow_opt = max(0, opt_hours - hours_today_from_plan)
     prev_export_end_min: int | None = None
     if committed_hour is not None:
         ends: list[int] = []
@@ -117,7 +129,7 @@ def run_horizon_smart_plans(
             "timer_schedule": {},
             "epsilon": epsilon,
         }
-        if need_tomorrow_hours > 0:
+        if need_tomorrow_opt > 0:
             smart_tomorrow = run_day_smart_q15_plan(
                 date_str=tomorrow_str,
                 pv_hourly=[float(v) for v in pv_tomorrow],
@@ -133,8 +145,10 @@ def run_horizon_smart_plans(
             )
     elif committed_hour is not None and committed_end_soc is not None:
         opt_from = plan_from_hour + 1
-        opt_horizon = max(0, hour_steps - 1)
-        if need_tomorrow_hours > 0 and opt_horizon > 0:
+        opt_horizon = max(0, opt_hours - 1)
+        hours_left_from_opt = max(0, 24 - opt_from) if opt_from <= 23 else 0
+        need_tom_from_opt = max(0, opt_horizon - hours_left_from_opt)
+        if need_tom_from_opt > 0 and opt_horizon > 0:
             rolling = run_rolling_smart_q15_plan(
                 date_str=today_str,
                 pv_hourly=pv_merged,
@@ -168,7 +182,7 @@ def run_horizon_smart_plans(
                 skip_export_hours=skip_export_hours,
                 prev_export_end_min=prev_export_end_min,
             )
-    elif need_tomorrow_hours > 0:
+    elif need_tomorrow_opt > 0:
         rolling = run_rolling_smart_q15_plan(
             date_str=today_str,
             pv_hourly=pv_merged,
@@ -180,7 +194,7 @@ def run_horizon_smart_plans(
             rce_quarters_tomorrow=rce_tomorrow_full,
             initial_soc_kwh=soc_kwh,
             from_hour=plan_from_hour,
-            horizon_hours=hour_steps,
+            horizon_hours=opt_hours,
             skip_export_hours=skip_export_hours,
         )
         smart_today = (rolling or {}).get("today")
@@ -199,6 +213,36 @@ def run_horizon_smart_plans(
             live_soc_kwh=soc_kwh,
             skip_export_hours=skip_export_hours,
         )
+    today_keep_until = min(24, int(plan_from_hour) + display_hours)
+    tom_keep = max(0, display_hours - hours_today_from_plan)
+    if smart_today:
+        q15_today = smart_today.get("q15_by_hour") or {}
+        for h in range(24):
+            if h < int(plan_from_hour) or h >= today_keep_until:
+                q15_today[h] = []
+        smart_today["q15_by_hour"] = q15_today
+        smart_today["q15_plan_rows"] = [
+            r for r in (smart_today.get("q15_plan_rows") or [])
+            if int(plan_from_hour) <= int(r.get("hour", 0)) < today_keep_until
+        ]
+        smart_today["timer_schedule"] = derive_timer_schedule_q15(
+            smart_today["q15_plan_rows"], cfg,
+        )
+    if smart_tomorrow:
+        q15_tom = smart_tomorrow.get("q15_by_hour") or {}
+        for h in range(24):
+            if h >= tom_keep:
+                q15_tom[h] = []
+        smart_tomorrow["q15_by_hour"] = q15_tom
+        smart_tomorrow["q15_plan_rows"] = [
+            r for r in (smart_tomorrow.get("q15_plan_rows") or [])
+            if int(r.get("hour", 0)) < tom_keep
+        ]
+        smart_tomorrow["timer_schedule"] = derive_timer_schedule_q15(
+            smart_tomorrow["q15_plan_rows"], cfg,
+        )
+        if tom_keep <= 0:
+            smart_tomorrow = None
     return smart_today, smart_tomorrow
 
 
@@ -464,136 +508,3 @@ def overlay_plan_row_soc_q15(
                 slots[h * 4 + q] = pct
 
 
-def soc_q15_from_q15_by_hour(plan: dict[str, Any] | None) -> list[float | None]:
-    """Full-day q15 SOC from the optimizer (today chart plan line)."""
-    out: list[float | None] = [None] * 96
-    if not plan:
-        return out
-    q15_by_hour = plan.get("q15_by_hour") or {}
-    for h in range(24):
-        slots = q15_by_hour.get(h) or []
-        for slot in slots:
-            q = int(slot.get("quarter", 0))
-            if not (0 <= q < 4):
-                continue
-            idx = h * 4 + q
-            v = slot.get("soc_pct")
-            out[idx] = round(float(v), 1) if v is not None else None
-    return out
-
-
-def tomorrow_chart_soc_seed_kwh(
-    all_rows: list[dict[str, Any]],
-    today_str: str,
-    smart_today: dict[str, Any] | None,
-    battery_cap: float,
-    day_start_soc: float,
-) -> float:
-    """EA end-of-today SOC (kWh) to seed tomorrow's as-if-midnight chart."""
-    tom_seed_kwh: float | None = None
-    for r in reversed(all_rows):
-        if str(r.get("plan_date") or "") != today_str:
-            continue
-        soc_pct = None
-        q15 = r.get("q15") or []
-        if q15 and q15[-1].get("soc") is not None:
-            soc_pct = float(q15[-1]["soc"])
-        elif r.get("soc") is not None:
-            soc_pct = float(r["soc"])
-        if soc_pct is None:
-            continue
-        pct = max(0.0, min(100.0, soc_pct))
-        tom_seed_kwh = (pct / 100.0) * battery_cap
-        break
-    if tom_seed_kwh is None and smart_today and smart_today.get("end_soc_kwh") is not None:
-        tom_seed_kwh = float(smart_today["end_soc_kwh"])
-    if tom_seed_kwh is None:
-        tom_seed_kwh = float(day_start_soc)
-    return max(0.0, min(battery_cap, float(tom_seed_kwh)))
-
-
-def build_chart_plan_soc_q15(
-    *,
-    today_str: str,
-    tomorrow_str: str,
-    pv_forecast_today: list[float],
-    load_forecast_today: list[float],
-    pv_tomorrow: list[float],
-    load_tomorrow: list[float],
-    cfg: dict,
-    rce_today: list,
-    rce_tomorrow_full: list | None,
-    day_start_soc: float,
-    today_timer_ov: dict,
-    tomorrow_timer_ov: dict,
-    all_rows: list[dict[str, Any]],
-    smart_today: dict[str, Any] | None,
-    battery_cap: float,
-    history_rows: list[dict[str, Any]] | None = None,
-) -> tuple[list[float | None], list[float | None]]:
-    """Chart SOC for the plan rows. Today uses those rows, not a second day run.
-
-    Completed hours come from history. Later hours come from the plan that
-    sets the timers, so a Smart+ sale hour drops SOC in that same hour.
-    """
-    today_plan_soc: list[float | None] = [None] * 96
-    overlay_plan_row_soc_q15(today_plan_soc, history_rows, today_str)
-    overlay_plan_row_soc_q15(today_plan_soc, all_rows, today_str)
-    if not any(v is not None for v in today_plan_soc):
-        day_plan_for_soc = run_day_smart_q15_plan(
-            date_str=today_str,
-            pv_hourly=pv_forecast_today,
-            load_hourly=load_forecast_today,
-            tomorrow_pv=pv_tomorrow,
-            tomorrow_load=load_tomorrow,
-            cfg=cfg,
-            rce_quarters=rce_today if len(rce_today) >= Q15_PER_HOUR * 24 else None,
-            initial_soc_kwh=day_start_soc,
-            from_hour=0,
-            front_load_skip_leading_slots=0,
-        )
-        if today_timer_ov:
-            day_plan_for_soc = apply_plan_timer_overrides_if_any(
-                day_plan_for_soc,
-                date_str=today_str,
-                pv_hourly=pv_forecast_today,
-                load_hourly=load_forecast_today,
-                tomorrow_pv=[float(v) for v in pv_tomorrow],
-                tomorrow_load=[float(v) for v in load_tomorrow],
-                cfg=cfg,
-                from_hour=0,
-                rce_quarters=rce_today if len(rce_today) >= Q15_PER_HOUR * 24 else None,
-                gap_mode="idle",
-            )
-        today_plan_soc = soc_q15_from_q15_by_hour(day_plan_for_soc)
-
-    tom_seed_kwh = tomorrow_chart_soc_seed_kwh(
-        all_rows, today_str, smart_today, battery_cap, day_start_soc,
-    )
-    day_plan_tomorrow_for_soc = run_day_smart_q15_plan(
-        date_str=tomorrow_str,
-        pv_hourly=[float(v) for v in pv_tomorrow],
-        load_hourly=[float(v) for v in load_tomorrow],
-        tomorrow_pv=[float(v) for v in pv_tomorrow],
-        tomorrow_load=[float(v) for v in load_tomorrow],
-        cfg=cfg,
-        rce_quarters=rce_tomorrow_full,
-        initial_soc_kwh=tom_seed_kwh,
-        from_hour=0,
-    )
-    if day_plan_tomorrow_for_soc and tomorrow_timer_ov:
-        day_plan_tomorrow_for_soc = apply_plan_timer_overrides_if_any(
-            day_plan_tomorrow_for_soc,
-            date_str=tomorrow_str,
-            pv_hourly=[float(v) for v in pv_tomorrow],
-            load_hourly=[float(v) for v in load_tomorrow],
-            tomorrow_pv=[float(v) for v in pv_tomorrow],
-            tomorrow_load=[float(v) for v in load_tomorrow],
-            cfg=cfg,
-            from_hour=0,
-            rce_quarters=rce_tomorrow_full,
-            gap_mode="idle",
-        )
-    tomorrow_plan_soc = soc_q15_from_q15_by_hour(day_plan_tomorrow_for_soc)
-    overlay_plan_row_soc_q15(tomorrow_plan_soc, all_rows, tomorrow_str)
-    return today_plan_soc, tomorrow_plan_soc

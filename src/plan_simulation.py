@@ -27,8 +27,6 @@ from .plan_cache_merge import (
 from .plan_orchestrator import overlay_plan_row_soc_q15
 from .simulation import (
     apply_locked_hour_labels_from_plan,
-    ea_today_end_soc_pct,
-    rebuild_tomorrow_plan_soc_from_ea_end,
     run_simulation,
 )
 from .simulation_config import (
@@ -170,17 +168,30 @@ def normalize_plan_soc_q15(plan: dict[str, Any] | None) -> dict[str, list[float 
 
 
 def _apply_visible_plan_soc(result: dict[str, Any]) -> None:
-    """Solid today SOC from the history and plan rows on *result*."""
+    """Solid chart SOC from Energy arbitrage history and plan rows.
+
+    Hours without an EA row stay blank.
+    """
     today_str = str(result.get("today_date") or "")
     if not today_str:
         return
+    try:
+        tomorrow_str = (
+            datetime.strptime(today_str, "%Y-%m-%d") + timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+    except ValueError:
+        tomorrow_str = ""
     today: list[float | None] = [None] * 96
     overlay_plan_row_soc_q15(today, result.get("history_rows"), today_str)
     overlay_plan_row_soc_q15(today, result.get("rows"), today_str)
+    tomorrow: list[float | None] = [None] * 96
+    if tomorrow_str:
+        overlay_plan_row_soc_q15(tomorrow, result.get("rows"), tomorrow_str)
     if not any(v is not None for v in today):
         return
     bundle = dict(result.get("plan_soc_q15") or {})
     bundle["today"] = today
+    bundle["tomorrow"] = tomorrow
     result["plan_soc_q15"] = bundle
     result["plan_soc_from_plan_rows"] = True
 
@@ -195,8 +206,7 @@ def compose_plan_soc_q15(
 
     Today stays frozen while *plan_soc_day_locked* for the same calendar day
     (unless *refresh*, or the stored curve is not yet the plan-row curve).
-    Tomorrow is the day run for hours the horizon does not cover, with plan
-    rows written over the hours they schedule.
+    Tomorrow is the EA snapshot: hours without a plan row stay blank.
     """
     old_bundle = (existing or {}).get("plan_soc_q15") or {}
     new_bundle = (fresh or {}).get("plan_soc_q15") or {}
@@ -227,9 +237,7 @@ def compose_plan_soc_q15(
     )
 
     today = old_today if locked else new_today
-    new_tom = _normalize_soc_q15(new_bundle.get("tomorrow"))
-    old_tom = _normalize_soc_q15(old_bundle.get("tomorrow"))
-    tomorrow = new_tom if any(v is not None for v in new_tom) else old_tom
+    tomorrow = _normalize_soc_q15(new_bundle.get("tomorrow"))
     return {"today": today, "tomorrow": tomorrow}
 
 
@@ -535,15 +543,6 @@ async def build_plan_simulation(
         # hourly_plan_refresh(unlock_plan_soc=True)).
         _apply_visible_plan_soc(result)
         result["plan_soc_q15"] = compose_plan_soc_q15(existing, result)
-        today_date = str(result.get("today_date") or now.strftime("%Y-%m-%d"))
-        result["plan_soc_q15"] = rebuild_tomorrow_plan_soc_from_ea_end(
-            result["plan_soc_q15"],
-            forecast=result.get("forecast") or forecast,
-            cfg=cfg,
-            today_date=today_date,
-            ea_end_soc_pct=ea_today_end_soc_pct(result),
-            plan_rows=result.get("rows"),
-        )
         result["plan_soc_day_locked"] = any(
             v is not None for v in (result["plan_soc_q15"].get("today") or [])
         )
@@ -605,20 +604,10 @@ async def hourly_plan_refresh(
                 rules=rules,
             )
 
-        # Solid today SOC follows the plan rows. The first row-sourced curve
-        # replaces a curve from the separate day run, then stays frozen.
+        # Solid chart SOC is the EA snapshot. Today stays frozen after lock.
         _apply_visible_plan_soc(result)
         result["plan_soc_q15"] = compose_plan_soc_q15(
             existing, result, refresh=unlock_plan_soc,
-        )
-        today_date = str(result.get("today_date") or now.strftime("%Y-%m-%d"))
-        result["plan_soc_q15"] = rebuild_tomorrow_plan_soc_from_ea_end(
-            result["plan_soc_q15"],
-            forecast=result.get("forecast") or forecast,
-            cfg=cfg,
-            today_date=today_date,
-            ea_end_soc_pct=ea_today_end_soc_pct(result),
-            plan_rows=result.get("rows"),
         )
         result["plan_soc_day_locked"] = any(
             v is not None for v in (result["plan_soc_q15"].get("today") or [])

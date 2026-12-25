@@ -202,6 +202,42 @@ def test_hourly_plan_refresh_unlock_plan_soc_passes_refresh_true():
     assert calls == [True, False]
 
 
+def test_compose_plan_soc_tomorrow_keeps_blank_unplanned_hours():
+    """Tomorrow Forecast SOC follows the fresh EA snapshot, including blank hours."""
+    from src.plan_simulation import compose_plan_soc_q15
+
+    existing = {
+        "today_date": "2026-12-25",
+        "plan_soc_day_locked": True,
+        "plan_soc_from_plan_rows": True,
+        "plan_soc_q15": {
+            "today": [20.0] * 96,
+            "tomorrow": [36.0] * 96,
+        },
+    }
+    fresh_tom = [None] * 96
+    fresh_tom[4 * 4] = 17.4
+    fresh_tom[8 * 4 + 3] = 31.9
+    fresh = {
+        "today_date": "2026-12-25",
+        "plan_soc_from_plan_rows": True,
+        "plan_soc_q15": {
+            "today": [18.0] * 96,
+            "tomorrow": fresh_tom,
+        },
+    }
+    out = compose_plan_soc_q15(existing, fresh)
+    assert out["today"][0] == 20.0
+    assert out["tomorrow"][4 * 4] == 17.4
+    assert out["tomorrow"][8 * 4 + 3] == 31.9
+    assert out["tomorrow"][9 * 4] is None
+    assert out["tomorrow"][22 * 4] is None
+
+    fresh["plan_soc_q15"]["tomorrow"] = [None] * 96
+    out = compose_plan_soc_q15(existing, fresh)
+    assert all(v is None for v in out["tomorrow"])
+
+
 def test_compose_plan_soc_refresh_false_keeps_lock():
     from src.plan_simulation import compose_plan_soc_q15
 
@@ -274,6 +310,73 @@ def test_actual_soc_independent_of_plan_series():
     assert actual["today"][4 * 4] == 16.0
     assert plan["plan_soc_q15"]["today"][2 * 4] == 40.0
     assert plan["plan_soc_q15"]["today"][5 * 4] == 40.0
+
+
+def test_forecast_soc_snapshots_ea_rows_and_leaves_unplanned_hours_blank():
+    """Forecast SOC is an EA snapshot: planned hours copy row SOC, other hours stay blank."""
+    from src.plan_simulation import _apply_visible_plan_soc
+
+    today = "2026-12-25"
+    tomorrow = "2026-12-26"
+    result = {
+        "today_date": today,
+        "history_rows": [
+            {
+                "plan_date": today,
+                "hour": 8,
+                "soc": 31.0,
+                "q15": [{"quarter": q, "soc": 31.0} for q in range(4)],
+            },
+        ],
+        "rows": [
+            {
+                "plan_date": today,
+                "hour": 22,
+                "soc": 16.9,
+                "q15": [
+                    {"quarter": 0, "soc": 18.7},
+                    {"quarter": 1, "soc": 18.1},
+                    {"quarter": 2, "soc": 17.5},
+                    {"quarter": 3, "soc": 16.9},
+                ],
+            },
+            {
+                "plan_date": tomorrow,
+                "hour": 4,
+                "soc": 25.5,
+                "q15": [
+                    {"quarter": 0, "soc": 17.4},
+                    {"quarter": 1, "soc": 20.1},
+                    {"quarter": 2, "soc": 22.8},
+                    {"quarter": 3, "soc": 25.5},
+                ],
+            },
+            {
+                "plan_date": tomorrow,
+                "hour": 8,
+                "soc": 31.9,
+                "q15": [{"quarter": q, "soc": 31.9} for q in range(4)],
+            },
+        ],
+        "plan_soc_q15": {
+            "today": [99.0] * 96,
+            "tomorrow": [36.0] * 96,
+        },
+    }
+    _apply_visible_plan_soc(result)
+    today_soc = result["plan_soc_q15"]["today"]
+    tomorrow_soc = result["plan_soc_q15"]["tomorrow"]
+    assert today_soc[8 * 4] == 31.0
+    assert today_soc[22 * 4] == 18.7
+    assert today_soc[22 * 4 + 3] == 16.9
+    assert today_soc[23 * 4] is None
+    assert tomorrow_soc[4 * 4] == 17.4
+    assert tomorrow_soc[4 * 4 + 3] == 25.5
+    assert tomorrow_soc[8 * 4 + 3] == 31.9
+    assert tomorrow_soc[9 * 4] is None
+    assert tomorrow_soc[22 * 4] is None
+    assert tomorrow_soc[23 * 4 + 3] is None
+    assert result["plan_soc_from_plan_rows"] is True
 
 
 def test_plan_row_soc_keeps_sale_on_the_planned_hour():

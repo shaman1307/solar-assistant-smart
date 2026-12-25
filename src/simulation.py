@@ -18,7 +18,6 @@ from .plan_q15 import (
     _merge_smart_day_plans,
     collect_q15_schedule_rows,
     merge_today_hourly_profile,
-    run_day_smart_q15_plan,
 )
 from .plan_hourly_actuals import (
     apply_current_hour_blend,
@@ -27,15 +26,12 @@ from .plan_hourly_actuals import (
     hourly_profile_to_q15,
     interval_end_label,
     last_available_soc_pct,
-    last_q15_soc_pct,
     resolve_day_start_soc_kwh,
 )
 from .plan_orchestrator import (
     assemble_ea_plan_rows,
-    build_chart_plan_soc_q15,
     overlay_plan_row_soc_q15,
     run_horizon_smart_plans,
-    soc_q15_from_q15_by_hour,
 )
 from .plan_optimizer import (
     battery_export_break_even_rce,
@@ -86,71 +82,6 @@ def ea_today_end_soc_pct(plan: dict[str, Any] | None) -> float | None:
             best = soc
     return best
 
-
-def rebuild_tomorrow_plan_soc_from_ea_end(
-    plan_soc_q15: dict[str, list[float | None]],
-    *,
-    forecast: dict[str, Any],
-    cfg: dict,
-    today_date: str,
-    ea_end_soc_pct: float | None,
-    plan_rows: list[dict[str, Any]] | None = None,
-) -> dict[str, list[float | None]]:
-    """Rebuild tomorrow chart SOC seeded from live EA end-of-today SOC.
-
-    Tomorrow stays unlocked and refreshes as EA end moves; once that calendar
-    day becomes *today*, compose freezes its solid curve.
-    """
-    today = plan_soc_q15.get("today") or []
-    if ea_end_soc_pct is None:
-        return plan_soc_q15
-
-    try:
-        base = datetime.strptime(str(today_date), "%Y-%m-%d")
-    except ValueError:
-        return plan_soc_q15
-    tomorrow_str = (base + timedelta(days=1)).strftime("%Y-%m-%d")
-    pv = [float(v) for v in (forecast.get("tomorrow") or {}).get("pv") or []]
-    load = [float(v) for v in (forecast.get("tomorrow") or {}).get("load") or []]
-    if len(pv) < 24 or len(load) < 24:
-        return plan_soc_q15
-
-    battery_cap = float(cfg["battery"]["capacity_kwh"])
-    end_pct = max(0.0, min(100.0, float(ea_end_soc_pct)))
-    seed_kwh = max(
-        0.0,
-        min(battery_cap, (end_pct / 100.0) * battery_cap),
-    )
-    quarters = quarter_rce_for_dates(tomorrow_str).get(tomorrow_str) or []
-    rce_q = quarters if len(quarters) >= Q15_PER_HOUR * 24 else None
-    day_plan = run_day_smart_q15_plan(
-        date_str=tomorrow_str,
-        pv_hourly=pv,
-        load_hourly=load,
-        tomorrow_pv=pv,
-        tomorrow_load=load,
-        cfg=cfg,
-        rce_quarters=rce_q,
-        initial_soc_kwh=seed_kwh,
-        from_hour=0,
-    )
-    tomorrow_timer_ov = get_timer_overrides_for_date(cfg, tomorrow_str)
-    if day_plan and tomorrow_timer_ov:
-        day_plan = apply_plan_timer_overrides_if_any(
-            day_plan,
-            date_str=tomorrow_str,
-            pv_hourly=pv,
-            load_hourly=load,
-            tomorrow_pv=pv,
-            tomorrow_load=load,
-            cfg=cfg,
-            from_hour=0,
-            rce_quarters=rce_q,
-            gap_mode="idle",
-        )
-    tomorrow = soc_q15_from_q15_by_hour(day_plan)
-    overlay_plan_row_soc_q15(tomorrow, plan_rows, tomorrow_str)
-    return {"today": list(today), "tomorrow": tomorrow}
 
 def _now_warsaw() -> datetime:
     from .influxdb import now_warsaw
@@ -626,24 +557,11 @@ def build_energy_arbitrage_plan(
         # Seed only for empty/new-day SQLite. Same-day history is attached later
         # via attach_immutable_history and never overwritten on rebuild.
 
-    today_plan_soc, tomorrow_plan_soc = build_chart_plan_soc_q15(
-        today_str=today_str,
-        tomorrow_str=tomorrow_str,
-        pv_forecast_today=pv_forecast_today,
-        load_forecast_today=load_forecast_today,
-        pv_tomorrow=pv_tomorrow,
-        load_tomorrow=load_tomorrow,
-        cfg=cfg,
-        rce_today=rce_today,
-        rce_tomorrow_full=rce_tomorrow_full,
-        day_start_soc=day_start_soc,
-        today_timer_ov=today_timer_ov,
-        tomorrow_timer_ov=tomorrow_timer_ov,
-        all_rows=all_rows,
-        smart_today=smart_today,
-        battery_cap=battery_cap,
-        history_rows=history_rows,
-    )
+    today_plan_soc: list[float | None] = [None] * 96
+    overlay_plan_row_soc_q15(today_plan_soc, history_rows, today_str)
+    overlay_plan_row_soc_q15(today_plan_soc, all_rows, today_str)
+    tomorrow_plan_soc: list[float | None] = [None] * 96
+    overlay_plan_row_soc_q15(tomorrow_plan_soc, all_rows, tomorrow_str)
 
 
     # Timer schedule covers hours after the current one.
